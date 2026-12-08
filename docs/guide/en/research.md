@@ -8,7 +8,7 @@
 - `research`: Jev selects complementary actions in parallel, reads discovered pages, assesses evidence gaps, and continues while useful and within budget. It chooses from program-built original/subquestion/gap query candidates; Jev does not generate arbitrary queries or tool calls. Only fetched/read content enters `citations`. Optional filtering and `SMART_SEARCH_JEV_SYNTHESIZE=false|auto|true` apply only here.
 - `deep` remains an offline planner. Its `steps[].command` entries are suggestions for manual/AI orchestration; `research` records its actual actions separately in `routing_decision.rounds` and `stage_results`.
 
-The default is `SMART_SEARCH_INTENT_ROUTER=jev`. Without a TypeSafe key or a valid judgment, `--fallback auto` uses local capability rules and reports degradation; `--fallback off` fails clearly. Explicit `local` never calls Jev. Legacy `hybrid` maps to `jev`; `rules` and `off` map to `local`. Old embedding/classifier keys remain stored but unused. `route-calibrate` is a retired, non-network compatibility command.
+The default is `SMART_SEARCH_INTENT_ROUTER=jev`. Without a TypeSafe key or a valid judgment, `--fallback auto` uses local capability rules and reports degradation; `--fallback off` fails clearly. Without a TypeSafe key, `research` stops after the first round that reads page text (`judgment_unavailable`) and is always reported as degraded; `deep` uses strict validation, which needs Jev to judge the evidence sufficient, so it never returns `ok=true`. `SMART_SEARCH_JEV_SYNTHESIZE=true` still summarizes the evidence that was read; `auto` needs Jev. Configure a TypeSafe key for dependable research. Explicit `local` never calls Jev. Legacy `hybrid` maps to `jev`; `rules` and `off` map to `local`. Old embedding/classifier keys remain stored but unused. `route-calibrate` is a retired, non-network compatibility command.
 
 `route` previews local capabilities without calling a model or retrieval provider. Add `--remote` only for an explicit, potentially billable Jev diagnostic. Direct provider commands keep their explicit behavior.
 
@@ -22,8 +22,8 @@ The shared total timeout defaults to 300 seconds (`SMART_SEARCH_TIMEOUT_SECONDS`
 | --- | --- | --- | --- |
 | `main_search` | `search` | xAI Responses, OpenAI-compatible Chat Completions or Responses | Broad answer generation and synthesis |
 | `docs_search` | `context7-library`, `context7-docs`, `exa-search` | Context7, Exa | Official docs, SDKs, APIs, framework/library evidence |
-| `web_search` | `zhipu-search`, `zhipu-mcp-search`, selected by `search` | Zhipu Web Search API, Zhipu Coding Plan MCP, Tavily, Firecrawl, TinyFish, DeepSeek | Chinese, domestic, current, domain-filtered, or supplementary web discovery |
-| `web_fetch` | `fetch`, `zhipu-mcp-reader` | Tavily, Jina Reader, Zhipu Coding Plan MCP Reader, Firecrawl, TinyFish, DeepSeek | Exact URL content extraction for evidence |
+| `web_search` | `zhipu-search`, `zhipu-mcp-search`, selected by `search` | Zhipu Web Search API, Zhipu Coding Plan MCP, Tavily, Firecrawl, TinyFish, DeepSeek, Yuanbao Search, SpecStream (experimental) | Chinese, domestic, current, domain-filtered, or supplementary web discovery |
+| `web_fetch` | `fetch`, `zhipu-mcp-reader` | Tavily, Jina Reader, Zhipu Coding Plan MCP Reader, Firecrawl, TinyFish, DeepSeek, SpecStream (experimental) | Exact URL content extraction for evidence |
 | `vertical_search` | `anysearch-domains`, `anysearch-search`, `anysearch-extract`, `anysearch-batch`, `sciverse-catalog`, `sciverse-search`, `sciverse-semantic`, `sciverse-read`, `sciverse-relations` | AnySearch and Sciverse (experimental) | Explicit structured vertical domains; Sciverse covers academic literature search, semantic search, content chunks, and citation relations |
 | `site_map` | `map` | Tavily | Site/documentation structure discovery |
 | `deep_planner` | `deep` / `dr` | Local planner only | Offline plan generation; no provider call by default |

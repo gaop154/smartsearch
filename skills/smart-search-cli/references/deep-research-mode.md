@@ -166,7 +166,7 @@ smart-search research "question" --budget deep --fallback auto --evidence-dir "<
 
 `research --fallback auto` permits local outage fallback and follow-up searches. `research --fallback off` disables both, while allowing reads of initially discovered URLs. Jev may choose complementary capabilities, but each provider remains limited to its supported operations. Every attempt records capability, provider, status, error type, latency, and result count.
 
-Research output includes `final_answer`, `citations`, `evidence_items`, `gap_check`, `provider_attempts`, `fallback_used`, `degraded`, `route_policy_version`, and `evidence_dir`. The default report contains evidence excerpts; optional model synthesis uses that same read evidence. Unfetched discovery candidates cannot support citations. If providers are exhausted or evidence cannot close, return the gaps rather than inventing missing claims.
+Research output includes `final_answer`, `citations`, `evidence_items`, `gap_check`, `completion`, `provider_attempts`, `fallback_used`, `degraded`, `route_policy_version`, and `evidence_dir`. `ok` keeps its retrieval meaning and sets the exit code, so a partial answer still exits `0`; `completion.answer` is `complete` only when read evidence closed the gaps and any planned synthesis or automatic synthesis decision completed. Otherwise `completion.reason` is `cancelled`, `no_read_evidence`, `synthesis_failed`, `synthesis_decision_failed`, `synthesis_decision_skipped` or `evidence_gaps`; report it together with `gap_check.gaps` and `synthesis` instead of presenting the excerpts as a finished answer. The default report contains evidence excerpts; optional model synthesis uses that same read evidence. Unfetched discovery candidates cannot support citations. If providers are exhausted or evidence cannot close, return the gaps rather than inventing missing claims.
 
 Research provider advantage routing:
 
@@ -180,7 +180,7 @@ Research provider advantage routing:
 - AnySearch: explicit vertical intent only, such as CVE, finance, legal, academic, and repository/codebase search.
 - Sciverse: explicit-only academic provider in this release; use direct `sciverse-*` commands rather than `research` fallback.
 
-Safe research overrides are `SMART_SEARCH_RESEARCH_PREFERRED_PROVIDERS` and `SMART_SEARCH_RESEARCH_DISABLED_PROVIDERS`. They may reorder or disable providers only inside capabilities the provider already supports; they must not move a provider across capability boundaries.
+Safe routing overrides are `SMART_SEARCH_RESEARCH_PREFERRED_PROVIDERS` and `SMART_SEARCH_RESEARCH_DISABLED_PROVIDERS`; despite the names they apply to automatic routing in both ordinary search and research. They may reorder or disable providers only inside capabilities the provider already supports; they must not move a provider across capability boundaries.
 
 ## Closeout Lessons
 

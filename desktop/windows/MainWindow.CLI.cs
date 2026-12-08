@@ -10,7 +10,11 @@ public sealed partial class MainWindow
 {
     private ContentControl? _nativeCliState;
     private bool _cliFirstStep;
+    // Set while the App installs, updates or removes a CLI; the manager's lists are rebuilt meanwhile.
+    private string? _cliOperation;
     private bool CliBlocked => _cliManager.Busy || _cliManager.Checking || AppInstallBlocked;
+    // Only a version check the user asked for shows progress; automatic ones report just their result.
+    private bool _cliCheckShown;
 
     private ContentControl BuildNativeCliPanel(bool firstStep = false)
     {
@@ -24,24 +28,43 @@ public sealed partial class MainWindow
     {
         if (_nativeCliState is null) return;
         var state = new StackPanel { Spacing = 12 };
+        var title = _cliFirstStep ? L("1. 准备本地环境") : L("本地环境");
+        if (_cliOperation is { } operation)
+        {
+            state.Children.Add(StepHeader(title, operation, ActionButton(L("环境详情…"), ShowCliSettingsAsync)));
+            state.Children.Add(new ProgressBar { IsIndeterminate = true });
+            _nativeCliState.Content = state;
+            return;
+        }
         var actions = new List<UIElement>();
-        if (_cliManager.Npm is null && _cliManager.Selected is null)
-            actions.Add(ActionButton(L("安装 Node.js"), async () =>
-                { await Windows.System.Launcher.LaunchUriAsync(new Uri("https://nodejs.org/en/download")); }, primary: true));
-        else if (_cliManager.CanInstall && (_cliManager.Selected?.Compatible != true || _cliManager.UpdateAvailable))
-            actions.Add(ActionButton(CliInstallTitle(), () => ManageNativeCliAsync(remove: false), primary: true,
-                operationKey: "native-cli-install", busyText: L("处理中…"), enabled: () => !CliBlocked && !CliReleaseUnavailable));
+        // Until detection ends nothing is known to be missing, so nothing is offered to install or choose.
+        var detected = !_cliManager.Busy && !_connecting;
+        if (detected)
+        {
+            // With nothing installed, offer every environment that can take a CLI: Windows and each probed WSL distribution.
+            var targets = _cliManager.Selected is null ? _cliManager.InstallTargets.Where(target => target.Npm is not null).ToList() : [];
+            if (targets.Count > 0)
+                actions.AddRange(targets.Select(target => ActionButton(InstallTargetTitle(target), () => ManageNativeCliAsync(remove: false, target.Id),
+                    primary: target == targets[0], operationKey: "native-cli-install:" + target.Id, busyText: L("处理中…"),
+                    enabled: () => !CliBlocked && !CliReleaseUnavailable)));
+            else if (_cliManager.Npm is null && _cliManager.Selected is null)
+                actions.Add(ActionButton(L("安装 Node.js"), async () =>
+                    { await Windows.System.Launcher.LaunchUriAsync(new Uri("https://nodejs.org/en/download")); }, primary: true));
+            else if (_cliManager.CanInstall && (_cliManager.Selected?.Compatible != true || _cliManager.UpdateAvailable))
+                actions.Add(ActionButton(CliInstallTitle(), () => ManageNativeCliAsync(remove: false), primary: true,
+                    operationKey: "native-cli-install", busyText: L("处理中…"), enabled: () => !CliBlocked && !CliReleaseUnavailable));
+        }
         if (!_backend.IsConnected)
             actions.Add(ActionButton(L("重新检测"), ConnectAsync, operationKey: "connect", enabled: () => !CliBlocked));
         actions.Add(ActionButton(L("环境详情…"), ShowCliSettingsAsync));
-        if (_cliManager.Selected?.Compatible != true)
+        if (detected && _cliManager.Selected?.Compatible != true)
         {
             actions.Add(new HyperlinkButton { Content = L("手动下载 CLI"), NavigateUri = new Uri("https://github.com/konbakuyomu/smartsearch/releases/latest") });
             actions.Add(ActionButton(L("选择已有 CLI…"), ChooseCliAsync, enabled: () => !CliBlocked));
         }
-        state.Children.Add(StepHeader(_cliFirstStep ? L("1. 准备本地环境") : L("本地环境"), CliStatus(), actions.ToArray()));
+        state.Children.Add(StepHeader(title, CliStatus(), actions.ToArray()));
         state.Children.Add(Secondary(CliExplanation()));
-        if (_cliManager.Checking || _cliManager.Busy) state.Children.Add(new ProgressBar { IsIndeterminate = true });
+        if (_cliManager.Busy || _cliManager.Checking && _cliCheckShown) state.Children.Add(new ProgressBar { IsIndeterminate = true });
         if (_cliManager.Message.Length > 0 && CliExplanation() != _cliManager.Message) state.Children.Add(Secondary(_cliManager.Message));
         if (_cliManager.CheckError.Length > 0) state.Children.Add(Secondary(L("检查更新失败，请稍后重试。")));
         _nativeCliState.Content = state;
@@ -71,15 +94,35 @@ public sealed partial class MainWindow
         {
             var installations = new ComboBox { ItemsSource = _cliManager.Installations, DisplayMemberPath = "Title",
                 SelectedItem = _cliManager.Selected, HorizontalAlignment = HorizontalAlignment.Stretch, IsEnabled = !blocked };
-            content.Children.Add(Section(L("已发现的安装"), [installations,
+            var found = new List<UIElement> { installations,
                 DeferredAction(L("使用所选安装"), async () =>
                 {
                     if (installations.SelectedItem is CLIInstallation selected)
                     {
                         _cliManager.SelectInstallation(selected.Id);
                         await ConnectAsync();
+                        // Each environment has its own npm, so its update state is checked again.
+                        await CheckCliAutomaticallyAsync(onLaunch: true);
                     }
-                }, !blocked)]));
+                }, !blocked) };
+            // The selected installation is updated from the main action; others are listed here.
+            var others = _cliManager.Installations.Where(item => item.Id != _cliManager.Selected?.Id && item.CanManage &&
+                (!item.Compatible || _cliManager.UpdateAvailableFor(item))).ToList();
+            if (others.Count > 0)
+                found.Add(ActionRow(others.Select(item => (UIElement)DeferredAction(L("更新 {0} 中的 CLI", item.Place),
+                    () => ManageNativeCliAsync(remove: false, item.Id), !blocked && !CliReleaseUnavailable)).ToArray()));
+            content.Children.Add(Section(L("已发现的安装"), found));
+        }
+        if (_cliManager.InstallTargets.Count > 0)
+        {
+            var targets = new List<UIElement> { Secondary(L("这些环境还没有 Smart Search CLI。安装使用该环境自己的 npm，不会改动其他环境。")) };
+            var buttons = _cliManager.InstallTargets.Where(target => target.Npm is not null)
+                .Select(target => (UIElement)DeferredAction(L("安装到 {0}", target.Place), () => ManageNativeCliAsync(remove: false, target.Id), !blocked && !CliReleaseUnavailable)).ToArray();
+            if (buttons.Length > 0) targets.Add(ActionRow(buttons));
+            targets.AddRange(_cliManager.InstallTargets.Where(target => target.Note.Length > 0).Select(target => (UIElement)Secondary(target.Note)));
+            if (_cliManager.InstallTargets.Any(target => target.Npm is null && target.Id.StartsWith(CLIInstallationManager.WslIdPrefix, StringComparison.Ordinal)))
+                targets.Add(new HyperlinkButton { Content = L("在 WSL 中安装 Node.js"), NavigateUri = new Uri("https://learn.microsoft.com/windows/dev-environment/javascript/nodejs-on-wsl") });
+            content.Children.Add(Section(L("未安装 CLI 的环境"), targets));
         }
         if (_cliManager.WslAvailable && _cliManager.ManualNpmPath.Length == 0 && _cliManager.ManualCliPath.Length == 0)
         {
@@ -96,7 +139,8 @@ public sealed partial class MainWindow
         environment.Children.Add(SectionHeading(L("npm 环境")));
         if (_cliManager.Npm is { } npm)
         {
-            environment.Children.Add(Secondary(L("npm {0} · {1}", npm.Version, npm.NpmPath)));
+            environment.Children.Add(Secondary(npm.Distribution.Length > 0 ? L("WSL {0} · npm {1} · {2}", npm.Distribution, npm.Version, npm.NpmPath)
+                : L("npm {0} · {1}", npm.Version, npm.NpmPath)));
             environment.Children.Add(Secondary(L("安装目录：{0}", npm.Prefix)));
         }
         else environment.Children.Add(Secondary(L("未找到 npm")));
@@ -124,10 +168,10 @@ public sealed partial class MainWindow
         content.Children.Add(SettingRow(L("自动检查 CLI 更新"), L("启动时及每 24 小时检查。"), automatic));
         if (_cliManager.CheckedAt is { } date)
             content.Children.Add(Secondary(L("上次检查：{0}", date.ToLocalTime().ToString("g"))));
-        var maintenance = new List<UIElement>
-        {
-            DeferredAction(CliInstallTitle(), () => ManageNativeCliAsync(remove: false), _cliManager.CanInstall && !blocked && !CliReleaseUnavailable)
-        };
+        // With nothing selected, the environments above carry their own install buttons.
+        var maintenance = new List<UIElement>();
+        if (_cliManager.Selected is not null)
+            maintenance.Add(DeferredAction(CliInstallTitle(), () => ManageNativeCliAsync(remove: false), _cliManager.CanInstall && !blocked && !CliReleaseUnavailable));
         if (_cliManager.Selected?.Source == "npm")
             maintenance.Add(DeferredAction(L("卸载 CLI"), () => ManageNativeCliAsync(remove: true), !blocked && _cliManager.Selected.CanManage));
         content.Children.Add(ActionRow(maintenance.ToArray()));
@@ -143,17 +187,45 @@ public sealed partial class MainWindow
 
     private async Task CheckCliVersionAsync()
     {
-        var check = _cliManager.CheckVersionAsync();
+        _cliCheckShown = true;
+        try
+        {
+            var check = _cliManager.CheckVersionAsync();
+            RenderCliState();
+            await check;
+        }
+        finally { _cliCheckShown = false; }
         RenderCliState();
-        await check;
+    }
+
+    // Detects the local environment again while connected. Another CLI is connected at once unless that would
+    // interrupt work; a CLI that is no longer found never replaces the working connection.
+    private async Task RedetectEnvironmentAsync(bool quietly)
+    {
+        var redetection = _cliManager.RedetectAsync(quietly);
         RenderCliState();
+        var result = await redetection;
+        RenderCliState();
+        if (result == CLIInstallationManager.Redetection.Missing)
+            ShowNotice(L("本地环境"), L("再次检测没有找到正在使用的 Smart Search CLI，当前连接保持不变。如已卸载或移动，请在“环境详情…”中重新检测。"), InfoBarSeverity.Warning);
+        if (result != CLIInstallationManager.Redetection.Changed) return;
+        // Switching restarts the backend, so it waits for the same moments as an App update.
+        if (AppInstallBlocked || _appUpdater.Downloading)
+        {
+            ShowNotice(L("本地环境"), L("Smart Search CLI 有变化。完成当前任务后，点击右上角的刷新即可切换。"), InfoBarSeverity.Informational);
+            return;
+        }
+        _cliManager.ShowRedetection();
+        await ConnectWithAsync(includeStoppedWsl: false, detect: false);
+        if (_backend.IsConnected && _cliManager.Selected is { } selected)
+            ShowNotice(L("本地环境"), L("Smart Search CLI 有变化，已切换到 {0}。", selected.Version), InfoBarSeverity.Success);
     }
 
     private bool CliReleaseUnavailable => _cliManager.LatestVersion.Length > 0 && !_cliManager.LatestSupportsBinary;
 
     private string CliStatus()
     {
-        if (_cliManager.Busy || _connecting) return L("正在检测本地环境…");
+        if (_cliManager.Busy || _connecting && _cliManager.Selected is null) return L("正在检测本地环境…");
         if (_cliManager.Selected is not { } installation)
             return _cliManager.Npm is null ? L("尚未找到 Node.js/npm 或可用的 Smart Search CLI") : L("Node.js/npm 已就绪，等待准备 Smart Search CLI");
         // With WSL around, say which side's configuration and Skills the App is editing.
@@ -161,7 +233,9 @@ public sealed partial class MainWindow
         if (!installation.Compatible)
             return place + (installation.InWsl ? L("{0} · 需要更新", installation.Version) : L("{0} · {1} · 需要更新或修复", installation.Source, installation.Version));
         if (_cliManager.UpdateAvailable) return place + L("{0} · 可更新至 {1}", installation.Version, _cliManager.LatestVersion);
-        return place + (_backend.IsConnected ? L("{0} · 已就绪", installation.Version) : L("{0} · 尚未连接", installation.Version));
+        // While reconnecting, the backend being replaced still runs.
+        return place + (_connecting ? L("{0} · 正在连接", installation.Version)
+            : _backend.IsConnected ? L("{0} · 已就绪", installation.Version) : L("{0} · 尚未连接", installation.Version));
     }
 
     private string CliExplanation()
@@ -172,6 +246,8 @@ public sealed partial class MainWindow
         if (_cliManager.Selected is { Note.Length: > 0 } installation) return installation.Note;
         if (_connectionFailed) return L("Smart Search CLI 已找到，但连接失败。请重新检测；错误详情显示在上方。");
         if (CliReleaseUnavailable && _cliManager.Selected is null) return L("npm 上尚未发布兼容版本。可手动下载独立 CLI，或稍后重新检查。");
+        if (_cliManager.Selected is null && _cliManager.InstallTargets.Any(target => target.Note.Length > 0))
+            return string.Join("\n", _cliManager.InstallTargets.Where(target => target.Note.Length > 0).Select(target => target.Note));
         return L("App 通过本机独立安装的 Smart Search CLI 读取配置并运行搜索，两者分别安装和更新。检测会复用已有的 mise 或 npm 安装。");
     }
 
@@ -191,6 +267,10 @@ public sealed partial class MainWindow
         if (_cliManager.Selected is null) return L("安装 CLI");
         return _cliManager.UpdateAvailable ? L("更新 CLI") : L("修复 CLI");
     }
+
+    // Without WSL there is only one place to install, as before.
+    private string InstallTargetTitle(CLIInstallTarget target) =>
+        _cliManager.InstallTargets.Count == 1 && _cliManager.WslDistributions.Count == 0 ? L("安装 CLI") : L("安装到 {0}", target.Place);
 
     private async Task SetNpmPathAsync(string path)
     {
@@ -214,7 +294,8 @@ public sealed partial class MainWindow
         RefreshActionButtons();
     }
 
-    private async Task ManageNativeCliAsync(bool remove)
+    // id names another installation or an install target; by default the selected installation.
+    private async Task ManageNativeCliAsync(bool remove, string? id = null)
     {
         if (CliBlocked) return;
         if (!remove)
@@ -226,24 +307,35 @@ public sealed partial class MainWindow
             if (!_cliManager.LatestSupportsBinary)
             { ShowNotice(L("CLI 尚不可安装"), L("npm 上尚未发布自带运行时的 CLI，请等待新版发布后再安装。"), InfoBarSeverity.Informational); return; }
         }
+        var installation = _cliManager.Installations.FirstOrDefault(item => item.Id == (id ?? _cliManager.Selected?.Id));
+        var target = installation is null ? _cliManager.InstallTargets.FirstOrDefault(item => id is null ? item.Npm is not null : item.Id == id) : null;
+        var location = installation is { InWsl: true } ? installation.Place + " · " + installation.Prefix
+            : installation?.Id ?? (target is null ? "" : target.Place + " · " + target.Npm?.Prefix);
         if (!await ConfirmAsync(remove ? L("卸载所选 CLI？") : L("安装或更新独立 CLI？"),
-            (_cliManager.Selected?.Id ?? _cliManager.Npm?.Prefix ?? "") + (remove ? "" : "\n" + L("CLI 最新版本：{0}", _cliManager.LatestVersion)) + "\n\n" + L("只处理所选 CLI；配置和 Skills 保留。App 自身不会更新。"),
+            location + (remove ? "" : "\n" + L("CLI 最新版本：{0}", _cliManager.LatestVersion)) + "\n\n" + L("只处理所选 CLI；配置和 Skills 保留。App 自身不会更新。"),
             remove ? L("卸载 CLI") : L("继续"))) return;
+        // Installing into another environment leaves the current connection alone.
+        var reconnect = _cliManager.Selected is null || installation?.Id == _cliManager.Selected.Id;
         _managingCLI = true;
-        _activityTimer.Stop();
-        await _backend.StopAsync();
-        _state = null;
+        _cliOperation = remove ? L("正在卸载 CLI…") : L("正在通过原管理器安装或更新 CLI…");
+        if (reconnect)
+        {
+            _activityTimer.Stop();
+            await _backend.StopAsync();
+            _state = null;
+        }
         RenderCurrentPage();
         Exception? failure = null;
         try
         {
             if (remove) await _cliManager.UninstallAsync();
-            else await _cliManager.InstallOrRepairAsync(_cliManager.LatestVersion);
+            else await _cliManager.InstallOrRepairAsync(_cliManager.LatestVersion, installation?.Id ?? target?.Id);
             ShowNotice(L("独立 CLI"), _cliManager.Message, InfoBarSeverity.Success);
         }
         catch (Exception error) { failure = error; }
-        finally { _managingCLI = false; }
-        await ConnectAsync();
+        finally { _managingCLI = false; _cliOperation = null; }
+        if (reconnect) await ConnectAsync();
+        else RenderCurrentPage();
         if (failure is not null) ShowNotice(L("CLI 操作未完成"), SafeMessage(failure), InfoBarSeverity.Error);
     }
 }

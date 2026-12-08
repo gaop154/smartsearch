@@ -14,11 +14,14 @@
 | `XAI_TOOLS` | 逗号分隔。可选 web_search 和 x_search。 | `web_search, x_search` | `web_search,x_search` |
 | `XAI_TIMEOUT_SECONDS` | 单次 xAI 请求的读取超时上限；留空则跟随总搜索预算（SMART_SEARCH_TIMEOUT_SECONDS）。 | `float` | 未设置 |
 | `XAI_REASONING_EFFORT` | 允许值 none / low / medium / high / xhigh / auto（minimal、max 为别名）；留空表示不发送 reasoning.effort。直连 xAI 官方 API 仅支持 low / medium / high。 | `text` | 未设置 |
+| `XAI_STREAM` | 开启后普通搜索和深入搜索的 xAI 请求都用 stream=true；命令行 --stream / --no-stream 可单次覆盖。流式失败不会改用非流式重试。 | `bool` | `false` |
 | `OPENAI_COMPATIBLE_API_URL` | 任何兼容 OpenAI 协议的服务都行。要和下面的 key 一起填才算配好。 | `url` | 未设置 |
 | `OPENAI_COMPATIBLE_API_KEY` | 下面的链接是 OpenAI 官方的。用中转或第三方服务的话，key 去对应服务商那里拿。 | `secret` | 未设置 |
 | `OPENAI_COMPATIBLE_MODEL` | 按服务商文档填，例如 gpt-4o、deepseek-chat。 | `text` | 未设置 |
 | `OPENAI_COMPATIBLE_FALLBACK_MODELS` | 逗号分隔。主模型不可用时按顺序往下试。 | `csv` | 未设置 |
-| `OPENAI_COMPATIBLE_API_MODE` | 大多数服务用 chat-completions。 | `chat-completions, responses` | `chat-completions` |
+| `OPENAI_COMPATIBLE_API_MODE` | 大多数服务用 chat-completions。要让 gpt-6.1-sol 这类只在 Responses 里联网的模型搜索，选 responses，再在下面的联网工具填 web_search。 | `chat-completions, responses` | `chat-completions` |
+| `OPENAI_COMPATIBLE_TOOLS` | 留空表示不发送工具。只在接口模式为 responses 时可用，只随搜索请求发送。用 OpenAI 官方 key 跑 gpt-6.1-sol 这类模型要联网，填 web_search；中转站只认旧名时填 web_search_preview；模型自带搜索（如 gpt-5-search-api）保持留空。 | `csv` | 未设置 |
+| `OPENAI_COMPATIBLE_REQUIRE_WEB_SEARCH` | 默认关闭：搜索请求带上联网工具但不强制调用，回答照常接受，尝试记录里的 web_search_verified 标出是否看到了完成的 web_search 调用。开启后请求加 tool_choice=required，没有完成的调用就报 quality_error。需要接口模式为 responses 且联网工具填了 web_search 或 web_search_preview；中转站不接受 tool_choice 时会返回 400/422，请保持关闭。 | `bool` | `false` |
 | `OPENAI_COMPATIBLE_STREAM` | 部分服务只在流式下才肯长时间思考。 | `bool` | `false` |
 | `OPENAI_COMPATIBLE_TIMEOUT_SECONDS` | 单次请求的读取超时上限；留空则跟随总搜索预算（SMART_SEARCH_TIMEOUT_SECONDS）。 | `float` | 未设置 |
 | `OPENAI_COMPATIBLE_REASONING_EFFORT` | 允许值 none / low / medium / high / xhigh / auto（minimal、max 为别名）；留空表示不发送。responses 模式发 reasoning.effort，chat-completions 模式发顶层 reasoning_effort。 | `text` | 未设置 |
@@ -58,9 +61,17 @@
 | `TINYFISH_SEARCH_API_URL` | TinyFish 搜索服务地址，与网页抓取地址不同；通常无需修改。 | `url` | `https://api.search.tinyfish.ai` |
 | `TINYFISH_FETCH_API_URL` | TinyFish 网页抓取服务地址，与搜索地址不同；通常无需修改。 | `url` | `https://api.fetch.tinyfish.ai` |
 | `TINYFISH_TIMEOUT_SECONDS` | 等待此服务单次响应的最长秒数；超时会返回错误或按当前策略兜底，通常保留默认值。 | `float` | `150` |
+| `YUANBAO_SECRET_ID` | 腾讯云 API 密钥的 SecretId，要和下面的 SecretKey 一起填。账号需开通元宝搜索；测试会发起一次真实搜索，计入调用额度。 | `secret` | 未设置 |
+| `YUANBAO_SECRET_KEY` | 与上面的 SecretId 配对的 SecretKey。 | `secret` | 未设置 |
+| `YUANBAO_API_URL` | 元宝搜索接口地址，请求按其中的域名签名；通常无需修改。 | `url` | `https://wsa.tencentcloudapi.com` |
+| `YUANBAO_TIMEOUT_SECONDS` | 等待此服务单次响应的最长秒数；超时会返回错误或按当前策略兜底，通常保留默认值。 | `float` | `30` |
 | `DEEPSEEK_API_KEY` | 与 DeepSeek 模型 API 共用 Key，一个 Key 支持网页搜索和抓取；按成功请求次数计费。测试会各发起一次真实请求。 | `secret` | 未设置 |
 | `DEEPSEEK_API_URL` | DeepSeek API 基础地址，程序会自动拼接 /v1/tools/search 和 /v1/tools/fetch；使用官方服务时保留默认值。 | `url` | `https://api.deepseek.com` |
 | `DEEPSEEK_TIMEOUT_SECONDS` | 等待此服务单次响应的最长秒数；超时会返回错误或按当前策略兜底，通常保留默认值。 | `float` | `60` |
+| `SPECSTREAM_API_KEY` | 一个 Key 支持网页搜索和网页正文提取，实验性。测试会各发起一次真实请求。 | `secret` | 未设置 |
+| `SPECSTREAM_SEARCH_API_URL` | SpecStream 搜索接口地址，使用官方服务时保留默认值。 | `url` | `https://api.specstream.ai/v1/web-search` |
+| `SPECSTREAM_FETCH_API_URL` | SpecStream 网页提取接口地址，使用官方服务时保留默认值。 | `url` | `https://api.specstream.ai/v1/extract` |
+| `SPECSTREAM_TIMEOUT_SECONDS` | 等待此服务单次响应的最长秒数；超时会返回错误或按当前策略兜底，通常保留默认值。 | `float` | `30` |
 | `ANYSEARCH_API_KEY` | 垂直领域搜索，实验性。 | `secret` | 未设置 |
 | `ANYSEARCH_API_URL` | AnySearch 的完整 MCP 接口地址，包含 /mcp；不是官网首页。 | `url` | `https://api.anysearch.com/mcp` |
 | `ANYSEARCH_TIMEOUT_SECONDS` | 等待此服务单次响应的最长秒数；超时会返回错误或按当前策略兜底，通常保留默认值。 | `float` | `30` |
@@ -74,7 +85,9 @@
 | `ZHIPU_MCP_READER_ENABLED` | 禁用后保留配置，不再发起请求。保存更改后生效。 | `bool` | `true` |
 | `FIRECRAWL_ENABLED` | 禁用后保留配置，不再发起请求。保存更改后生效。 | `bool` | `true` |
 | `TINYFISH_ENABLED` | 禁用后保留配置，不再发起请求。保存更改后生效。 | `bool` | `true` |
+| `YUANBAO_ENABLED` | 禁用后保留配置，不再发起请求。保存更改后生效。 | `bool` | `true` |
 | `DEEPSEEK_ENABLED` | 禁用后保留配置，不再发起请求。保存更改后生效。 | `bool` | `true` |
+| `SPECSTREAM_ENABLED` | 禁用后保留配置，不再发起请求。保存更改后生效。 | `bool` | `true` |
 | `JINA_ENABLED` | 禁用后保留配置，不再发起请求。保存更改后生效。 | `bool` | `true` |
 | `ANYSEARCH_ENABLED` | 禁用后保留配置，不再发起请求。保存更改后生效。 | `bool` | `true` |
 | `SCIVERSE_ENABLED` | 禁用后保留配置，不再发起请求。保存更改后生效。 | `bool` | `true` |
@@ -85,7 +98,7 @@
 | --- | --- | --- | --- |
 | `SMART_SEARCH_INTENT_ROUTER` | Jev 优先自动选路；本地模式不调用路由模型。普通搜索始终为单轮。 | `jev, local` | `jev` |
 | `TYPESAFE_API_KEY` | 可选。默认使用 Jev 选路；留空会在本地选择已配置的检索渠道。 | `secret` | 未设置 |
-| `TYPESAFE_API_URL` | 仅 JEV 模式使用的 TypeSafe 基础地址；默认 https://api.typesafe.ai/v1，程序会补上 /systemone。不是搜索服务商地址。 | `url` | `https://api.typesafe.ai/v1` |
+| `TYPESAFE_API_URL` | 仅 JEV 模式使用的 TypeSafe 基础地址；默认 https://api.typesafe.ai/v1，程序会补上 /systemone。提供 /v1/systemone 的中转站也可以填这里。不是搜索服务商地址。 | `url` | `https://api.typesafe.ai/v1` |
 | `TYPESAFE_MODEL` | TypeSafe 用来判断渠道和证据的模型标识；与主搜索模型无关，通常保留默认值。 | `text` | `jev-latest` |
 | `SMART_SEARCH_JEV_TIMEOUT_SECONDS` | 等待此服务单次响应的最长秒数；超时会返回错误或按当前策略兜底，通常保留默认值。 | `float` | `15` |
 | `SMART_SEARCH_JEV_MAX_ROUNDS` | 仅影响深入搜索。证据足够会提前停止；普通搜索不使用此设置。 | `int` | `3` |

@@ -14,11 +14,14 @@ Generated from current configuration metadata. Active keys appear below. Retired
 | `XAI_TOOLS` | Comma separated. web_search and x_search are the supported values. | `web_search, x_search` | `web_search,x_search` |
 | `XAI_TIMEOUT_SECONDS` | Read timeout ceiling for one xAI request; leave empty to follow the total search budget (SMART_SEARCH_TIMEOUT_SECONDS). | `float` | Not set |
 | `XAI_REASONING_EFFORT` | Allowed values: none / low / medium / high / xhigh / auto (aliases: minimal, max); leave empty to omit reasoning.effort. The official xAI API only accepts low / medium / high. | `text` | Not set |
+| `XAI_STREAM` | When on, xAI requests in search and research use stream=true; --stream / --no-stream overrides a single run. A failed stream is not retried without streaming. | `bool` | `false` |
 | `OPENAI_COMPATIBLE_API_URL` | Any OpenAI-protocol service works. Counts as configured only together with the key below. | `url` | Not set |
 | `OPENAI_COMPATIBLE_API_KEY` | The link below is OpenAI's own. Using a relay or another provider? Get the key from them instead. | `secret` | Not set |
 | `OPENAI_COMPATIBLE_MODEL` | Whatever your provider documents, e.g. gpt-4o or deepseek-chat. | `text` | Not set |
 | `OPENAI_COMPATIBLE_FALLBACK_MODELS` | Comma separated. Tried in order when the main model is unavailable. | `csv` | Not set |
-| `OPENAI_COMPATIBLE_API_MODE` | Most services want chat-completions. | `chat-completions, responses` | `chat-completions` |
+| `OPENAI_COMPATIBLE_API_MODE` | Most services want chat-completions. For models such as gpt-6.1-sol that only search through Responses, choose responses and set the tools below to web_search. | `chat-completions, responses` | `chat-completions` |
+| `OPENAI_COMPATIBLE_TOOLS` | Leave empty to send no tool. Only with API mode responses, and sent with search requests only. Enter web_search to let models such as gpt-6.1-sol search with an official OpenAI key; enter web_search_preview for relays that only know the older name; keep it empty for models that search on their own, such as gpt-5-search-api. | `csv` | Not set |
+| `OPENAI_COMPATIBLE_REQUIRE_WEB_SEARCH` | Off by default: search requests carry the tools without forcing them, answers are accepted as before, and web_search_verified in the attempt record shows whether a completed web_search call was seen. On, requests add tool_choice=required and an answer without a completed call is a quality_error. Needs API mode responses and the tools above set to web_search or web_search_preview; keep it off for relays that answer tool_choice with 400/422. | `bool` | `false` |
 | `OPENAI_COMPATIBLE_STREAM` | Some services only think for long under streaming. | `bool` | `false` |
 | `OPENAI_COMPATIBLE_TIMEOUT_SECONDS` | Read timeout ceiling for one request; leave empty to follow the total search budget (SMART_SEARCH_TIMEOUT_SECONDS). | `float` | Not set |
 | `OPENAI_COMPATIBLE_REASONING_EFFORT` | Allowed values: none / low / medium / high / xhigh / auto (aliases: minimal, max); leave empty to omit. Sent as reasoning.effort in responses mode, top-level reasoning_effort in chat-completions mode. | `text` | Not set |
@@ -58,9 +61,17 @@ Generated from current configuration metadata. Active keys appear below. Retired
 | `TINYFISH_SEARCH_API_URL` | TinyFish search service URL, separate from its page-fetching service. Usually unchanged. | `url` | `https://api.search.tinyfish.ai` |
 | `TINYFISH_FETCH_API_URL` | TinyFish page-fetching service URL, separate from search. Usually unchanged. | `url` | `https://api.fetch.tinyfish.ai` |
 | `TINYFISH_TIMEOUT_SECONDS` | Maximum seconds to wait for one response from this service. A timeout returns an error or uses the configured fallback; normally leave the default. | `float` | `150` |
+| `YUANBAO_SECRET_ID` | The SecretId of a Tencent Cloud API key, filled in together with the SecretKey below. The account needs Yuanbao Search enabled. Testing runs one real search, which counts against the quota. | `secret` | Not set |
+| `YUANBAO_SECRET_KEY` | The SecretKey paired with the SecretId above. | `secret` | Not set |
+| `YUANBAO_API_URL` | Yuanbao Search API URL; requests are signed for its host. Usually unchanged. | `url` | `https://wsa.tencentcloudapi.com` |
+| `YUANBAO_TIMEOUT_SECONDS` | Maximum seconds to wait for one response from this service. A timeout returns an error or uses the configured fallback; normally leave the default. | `float` | `30` |
 | `DEEPSEEK_API_KEY` | The same key as the DeepSeek model API; one key enables web search and page fetching. Billed per successful request. Testing makes one real request for each capability. | `secret` | Not set |
 | `DEEPSEEK_API_URL` | DeepSeek API base URL. /v1/tools/search and /v1/tools/fetch are appended automatically; keep the default for the official service. | `url` | `https://api.deepseek.com` |
 | `DEEPSEEK_TIMEOUT_SECONDS` | Maximum seconds to wait for one response from this service. A timeout returns an error or uses the configured fallback; normally leave the default. | `float` | `60` |
+| `SPECSTREAM_API_KEY` | One key enables web search and page extraction. Experimental. Testing makes one real request for each capability. | `secret` | Not set |
+| `SPECSTREAM_SEARCH_API_URL` | SpecStream search endpoint URL. Keep the default for the official service. | `url` | `https://api.specstream.ai/v1/web-search` |
+| `SPECSTREAM_FETCH_API_URL` | SpecStream extract endpoint URL. Keep the default for the official service. | `url` | `https://api.specstream.ai/v1/extract` |
+| `SPECSTREAM_TIMEOUT_SECONDS` | Maximum seconds to wait for one response from this service. A timeout returns an error or uses the configured fallback; normally leave the default. | `float` | `30` |
 | `ANYSEARCH_API_KEY` | Vertical-domain search. Experimental. | `secret` | Not set |
 | `ANYSEARCH_API_URL` | Full AnySearch MCP endpoint including /mcp, not the website home page. | `url` | `https://api.anysearch.com/mcp` |
 | `ANYSEARCH_TIMEOUT_SECONDS` | Maximum seconds to wait for one response from this service. A timeout returns an error or uses the configured fallback; normally leave the default. | `float` | `30` |
@@ -74,7 +85,9 @@ Generated from current configuration metadata. Active keys appear below. Retired
 | `ZHIPU_MCP_READER_ENABLED` | Disabling keeps the configuration and stops requests. Takes effect after saving changes. | `bool` | `true` |
 | `FIRECRAWL_ENABLED` | Disabling keeps the configuration and stops requests. Takes effect after saving changes. | `bool` | `true` |
 | `TINYFISH_ENABLED` | Disabling keeps the configuration and stops requests. Takes effect after saving changes. | `bool` | `true` |
+| `YUANBAO_ENABLED` | Disabling keeps the configuration and stops requests. Takes effect after saving changes. | `bool` | `true` |
 | `DEEPSEEK_ENABLED` | Disabling keeps the configuration and stops requests. Takes effect after saving changes. | `bool` | `true` |
+| `SPECSTREAM_ENABLED` | Disabling keeps the configuration and stops requests. Takes effect after saving changes. | `bool` | `true` |
 | `JINA_ENABLED` | Disabling keeps the configuration and stops requests. Takes effect after saving changes. | `bool` | `true` |
 | `ANYSEARCH_ENABLED` | Disabling keeps the configuration and stops requests. Takes effect after saving changes. | `bool` | `true` |
 | `SCIVERSE_ENABLED` | Disabling keeps the configuration and stops requests. Takes effect after saving changes. | `bool` | `true` |
@@ -85,7 +98,7 @@ Generated from current configuration metadata. Active keys appear below. Retired
 | --- | --- | --- | --- |
 | `SMART_SEARCH_INTENT_ROUTER` | Jev selects a channel when available; local mode calls no router model. Ordinary search always uses one round. | `jev, local` | `jev` |
 | `TYPESAFE_API_KEY` | Optional. The default uses Jev; without a key it selects a configured retrieval channel locally. | `secret` | Not set |
-| `TYPESAFE_API_URL` | TypeSafe base URL for JEV mode only. Defaults to https://api.typesafe.ai/v1; /systemone is added automatically. This is not a search-provider URL. | `url` | `https://api.typesafe.ai/v1` |
+| `TYPESAFE_API_URL` | TypeSafe base URL for JEV mode only. Defaults to https://api.typesafe.ai/v1; /systemone is added automatically. A relay that serves /v1/systemone also works. This is not a search-provider URL. | `url` | `https://api.typesafe.ai/v1` |
 | `TYPESAFE_MODEL` | TypeSafe model identifier for judging channels and evidence, separate from the main search model. Usually leave the default. | `text` | `jev-latest` |
 | `SMART_SEARCH_JEV_TIMEOUT_SECONDS` | Maximum seconds to wait for one response from this service. A timeout returns an error or uses the configured fallback; normally leave the default. | `float` | `15` |
 | `SMART_SEARCH_JEV_MAX_ROUNDS` | Research only. Stops early when sufficient; ordinary search ignores this setting. | `int` | `3` |

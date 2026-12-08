@@ -14,6 +14,7 @@ from .base import BaseSearchProvider
 from .openai_compatible import OpenAICompatibleSearchProvider, _StopAfterSlowFailure, _StopAtDeadline, _WaitWithRetryAfter, _is_retryable_exception, get_local_time_info
 from ..config import config
 from ..logger import log_info
+from ..provider_errors import ProviderCallError
 from ..utils import search_prompt
 
 
@@ -91,26 +92,46 @@ class XAIResponsesSearchProvider(BaseSearchProvider):
             _logger.warning("SSL_VERIFY=false: xAI Responses API 请求已禁用 SSL 证书验证，存在安全风险")
         return verify
 
+    def request_options(self) -> dict[str, Any]:
+        """The transport and reasoning fields that searches and connection tests both send."""
+        options: dict[str, Any] = {"stream": self.stream}
+        if self.reasoning_effort:
+            options["reasoning"] = {"effort": self.reasoning_effort}
+        return options
+
+    async def parse_stream(self, response: httpx.Response, ctx=None) -> str:
+        parser = OpenAICompatibleSearchProvider(self.api_url, self.api_key, self.model, api_mode="responses")
+        return await parser._parse_responses_streaming_response(response, ctx)
+
     def _build_search_payload(self, query: str, platform: str = "") -> dict[str, Any]:
         platform_prompt = ""
         if platform:
             platform_prompt = "\n\nYou should search the web for the information you need, and focus on these platform: " + platform + "\n"
         time_context = get_local_time_info() + "\n"
-        payload: dict[str, Any] = {
+        return {
             "model": self.model,
             "instructions": search_prompt,
             "input": [{"role": "user", "content": time_context + query + platform_prompt}],
-            "stream": self.stream,
             "tools": [{"type": tool} for tool in self.tools],
+            **self.request_options(),
         }
-        if self.reasoning_effort:
-            payload["reasoning"] = {"effort": self.reasoning_effort}
-        return payload
 
     async def search(self, query: str, platform: str = "", ctx=None) -> str:
         payload = self._build_search_payload(query, platform)
         await log_info(ctx, f"platform_prompt: {query}", config.debug_enabled)
-        return await self._execute_response_with_retry(self._build_api_headers(), payload, ctx)
+        try:
+            return await self._execute_response_with_retry(self._build_api_headers(), payload, ctx)
+        except httpx.HTTPStatusError as exc:
+            # The default XAI_TOOLS includes x_search, which only xAI serves; other Responses
+            # services (OpenAI, most relays) answer 400. Say which setting to change.
+            if exc.response.status_code == 400 and "x_search" in self.tools and "x_search" in (exc.response.text or ""):
+                host = urlsplit(self.api_url).netloc or self.api_url
+                raise ProviderCallError(
+                    "parameter_error",
+                    source_message('{0} 不支持 XAI_TOOLS 里的 x_search（HTTP 400）。x_search 只有 xAI 官方接口能用；把 XAI_TOOLS 改成 web_search 再试。', host),
+                    additional_secrets=(self.api_key,),
+                ) from exc
+            raise
 
     async def _execute_response_with_retry(self, headers: dict, payload: dict, ctx=None) -> str:
         timeout = self._request_timeout()
@@ -138,10 +159,7 @@ class XAIResponsesSearchProvider(BaseSearchProvider):
                             if response.status_code >= 400:
                                 await response.aread()
                             response.raise_for_status()
-                            parser = OpenAICompatibleSearchProvider(
-                                self.api_url, self.api_key, self.model, api_mode="responses",
-                            )
-                            answer = await parser._parse_responses_streaming_response(response, ctx)
+                            answer = await self.parse_stream(response, ctx)
                             if answer and not _SERIALIZED_SOURCES_PATTERN.search(answer):
                                 sources = self._extract_inline_urls(answer)
                                 if sources:

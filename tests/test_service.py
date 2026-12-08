@@ -24,6 +24,7 @@ def _reset_config(monkeypatch, tmp_path):
         "OPENAI_COMPATIBLE_MODEL",
         "OPENAI_COMPATIBLE_FALLBACK_MODELS",
         "OPENAI_COMPATIBLE_API_MODE",
+        "OPENAI_COMPATIBLE_TOOLS",
         "OPENAI_COMPATIBLE_STREAM",
         "SMART_SEARCH_INTENT_ROUTER",
         "SMART_SEARCH_TIMEOUT_SECONDS",
@@ -145,6 +146,25 @@ def test_openai_compatible_fallback_models_are_ordered_deduped_and_reported(monk
     assert current_result["openai_compatible_fallback_models"] == ["fallback-a", "fallback-b"]
 
 
+def test_xai_stream_rejects_values_that_are_not_booleans(monkeypatch, tmp_path):
+    _reset_config(monkeypatch, tmp_path)
+
+    rejected = service.config_set("XAI_STREAM", "on")
+    saved = service.config_set("XAI_STREAM", "Yes")
+
+    assert rejected["ok"] is False
+    assert "Invalid XAI_STREAM" in rejected["error"]
+    assert saved["ok"] is True
+    assert service.config.xai_stream is True
+
+
+def test_current_model_reports_xai_stream(monkeypatch, tmp_path):
+    _reset_config(monkeypatch, tmp_path)
+    monkeypatch.setenv("XAI_STREAM", "true")
+
+    assert service.current_model()["xai_stream"] is True
+
+
 def test_openai_compatible_stream_config_defaults_and_boolean_styles(monkeypatch, tmp_path):
     _reset_config(monkeypatch, tmp_path)
 
@@ -171,6 +191,147 @@ def test_openai_compatible_api_mode_defaults_validates_and_reports(monkeypatch, 
     assert invalid["error_type"] == "parameter_error"
     assert "Invalid OPENAI_COMPATIBLE_API_MODE" in invalid["error"]
     assert service.config.openai_compatible_api_mode == "responses"
+
+
+def test_openai_compatible_tools_need_responses_mode_on_write_and_read(monkeypatch, tmp_path):
+    _reset_config(monkeypatch, tmp_path)
+    assert service.config.openai_compatible_tools == []
+
+    unknown = service.config_set("OPENAI_COMPATIBLE_TOOLS", "web_search,x_search")
+    assert unknown["ok"] is False and unknown["error_type"] == "parameter_error"
+    assert "Invalid OPENAI_COMPATIBLE_TOOLS: x_search" in unknown["error"]
+
+    too_early = service.config_set("OPENAI_COMPATIBLE_TOOLS", "web_search")
+    assert too_early["ok"] is False and "OPENAI_COMPATIBLE_API_MODE=responses" in too_early["error"]
+
+    assert service.config_set("OPENAI_COMPATIBLE_API_MODE", "responses")["ok"] is True
+    assert service.config_set("OPENAI_COMPATIBLE_TOOLS", " Web_Search , web_search ")["ok"] is True
+    assert service.config.openai_compatible_tools == ["web_search"]
+    assert service.config.get_config_info()["OPENAI_COMPATIBLE_TOOLS"] == "web_search"
+
+    back_to_chat = service.config_set("OPENAI_COMPATIBLE_API_MODE", "chat-completions")
+    assert back_to_chat["ok"] is False and "clear OPENAI_COMPATIBLE_TOOLS" in back_to_chat["error"]
+    assert service.config.openai_compatible_api_mode == "responses"
+    assert service.config_set("OPENAI_COMPATIBLE_TOOLS", "")["ok"] is True
+    assert service.config_set("OPENAI_COMPATIBLE_API_MODE", "chat-completions")["ok"] is True
+
+
+def test_openai_compatible_tools_from_the_environment_are_reported_when_unusable(monkeypatch, tmp_path):
+    _reset_config(monkeypatch, tmp_path)
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_URL", "https://api.openai.com/v1")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "sk-test")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_TOOLS", "web_search")
+
+    with pytest.raises(ValueError, match="OPENAI_COMPATIBLE_API_MODE=responses"):
+        service.config.openai_compatible_tools
+    assert "OPENAI_COMPATIBLE_API_MODE=responses" in service.config.get_config_info()["config_status"]
+    model = service.current_model()
+    assert model["ok"] is False and model["error_type"] == "parameter_error"
+
+
+def test_openai_compatible_tools_reach_the_provider_and_fallback_models(monkeypatch, tmp_path):
+    _reset_config(monkeypatch, tmp_path)
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_URL", "https://api.openai.com/v1")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "sk-test")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_MODEL", "gpt-6.1-sol")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_FALLBACK_MODELS", "gpt-6-astra")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_MODE", "responses")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_TOOLS", "web_search")
+
+    configs = service._main_search_provider_configs(providers="openai-compatible")
+    candidates = service._openai_model_candidates(configs[0], fallback_mode="auto", model_override="")
+    providers = service._main_search_providers(candidates, fallback="auto")
+
+    assert [(item.model, item.tools) for item in providers] == [("gpt-6.1-sol", ["web_search"]), ("gpt-6-astra", ["web_search"])]
+    assert service.current_model()["openai_compatible_tools"] == ["web_search"]
+
+
+@pytest.mark.asyncio
+async def test_search_rejects_tools_without_responses_mode_before_a_request(monkeypatch, tmp_path):
+    _reset_config(monkeypatch, tmp_path)
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_URL", "https://api.openai.com/v1")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "sk-test")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_TOOLS", "web_search")
+
+    async def should_not_run(self, query, platform="", ctx=None):
+        raise AssertionError("provider should not run when its tools can never be sent")
+
+    monkeypatch.setattr(service.OpenAICompatibleSearchProvider, "search", should_not_run)
+    result = await service.search("what is example", providers="openai-compatible")
+
+    assert result["ok"] is False
+    assert result["error_type"] == "parameter_error"
+    assert "OPENAI_COMPATIBLE_API_MODE=responses" in result["error"]
+
+
+def test_web_search_verification_is_off_by_default_and_needs_tools_to_turn_on(monkeypatch, tmp_path):
+    _reset_config(monkeypatch, tmp_path)
+    assert service.config.openai_compatible_require_web_search is False
+    assert service.config.get_config_info()["OPENAI_COMPATIBLE_REQUIRE_WEB_SEARCH"] is False
+
+    invalid = service.config_set("OPENAI_COMPATIBLE_REQUIRE_WEB_SEARCH", "sometimes")
+    assert invalid["ok"] is False and "Invalid OPENAI_COMPATIBLE_REQUIRE_WEB_SEARCH" in invalid["error"]
+    without_tools = service.config_set("OPENAI_COMPATIBLE_REQUIRE_WEB_SEARCH", "true")
+    assert without_tools["ok"] is False and without_tools["error_type"] == "parameter_error"
+    assert "OPENAI_COMPATIBLE_TOOLS=web_search" in without_tools["error"]
+    assert service.config_set("OPENAI_COMPATIBLE_REQUIRE_WEB_SEARCH", "false")["ok"] is True
+
+    batch = service.config.update_config_values({"OPENAI_COMPATIBLE_API_MODE": "responses", "OPENAI_COMPATIBLE_TOOLS": "web_search",
+                                                 "OPENAI_COMPATIBLE_REQUIRE_WEB_SEARCH": "true"})
+    assert batch["ok"] is True
+    assert service.config.openai_compatible_require_web_search is True
+    assert service.config.get_config_info()["OPENAI_COMPATIBLE_REQUIRE_WEB_SEARCH"] is True
+
+    # The tools cannot go while verification still depends on them.
+    clear_tools = service.config_set("OPENAI_COMPATIBLE_TOOLS", "")
+    assert clear_tools["ok"] is False and "OPENAI_COMPATIBLE_REQUIRE_WEB_SEARCH" in clear_tools["error"]
+    assert service.config.openai_compatible_tools == ["web_search"]
+    assert service.config_set("OPENAI_COMPATIBLE_REQUIRE_WEB_SEARCH", "")["ok"] is True
+    assert service.config_set("OPENAI_COMPATIBLE_TOOLS", "")["ok"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,tools", [("chat-completions", ""), ("responses", "")])
+async def test_required_web_search_without_a_web_search_tool_is_a_parameter_error(monkeypatch, tmp_path, mode, tools):
+    _reset_config(monkeypatch, tmp_path)
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_URL", "https://api.openai.com/v1")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "sk-test")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_MODE", mode)
+    monkeypatch.setenv("OPENAI_COMPATIBLE_TOOLS", tools)
+    monkeypatch.setenv("OPENAI_COMPATIBLE_REQUIRE_WEB_SEARCH", "true")
+
+    async def should_not_run(self, query, platform="", ctx=None):
+        raise AssertionError("an unprovable verification must be reported before any request")
+
+    monkeypatch.setattr(service.OpenAICompatibleSearchProvider, "search", should_not_run)
+    result = await service.search("what is example", providers="openai-compatible")
+    assert result["ok"] is False and result["error_type"] == "parameter_error"
+    assert "OPENAI_COMPATIBLE_REQUIRE_WEB_SEARCH" in result["error"]
+    model = service.current_model()
+    assert model["ok"] is False and model["error_type"] == "parameter_error"
+    diagnosis = await service.diagnose_openai_compatible()
+    assert diagnosis["error_type"] == "parameter_error" and diagnosis["checks"] == []
+    assert "OPENAI_COMPATIBLE_REQUIRE_WEB_SEARCH" in service.config.get_config_info()["config_status"]
+
+
+def test_required_web_search_reaches_the_provider_and_fallback_models(monkeypatch, tmp_path):
+    _reset_config(monkeypatch, tmp_path)
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_URL", "https://api.openai.com/v1")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "sk-test")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_MODEL", "gpt-6.1-sol")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_FALLBACK_MODELS", "gpt-6-astra")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_MODE", "responses")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_TOOLS", "web_search")
+
+    configs = service._main_search_provider_configs(providers="openai-compatible")
+    assert configs[0]["require_web_search"] is False
+    monkeypatch.setenv("OPENAI_COMPATIBLE_REQUIRE_WEB_SEARCH", "true")
+    configs = service._main_search_provider_configs(providers="openai-compatible")
+    candidates = service._openai_model_candidates(configs[0], fallback_mode="auto", model_override="")
+    providers = service._main_search_providers(candidates, fallback="auto")
+
+    assert [(item.model, item.require_web_search) for item in providers] == [("gpt-6.1-sol", True), ("gpt-6-astra", True)]
+    assert service.current_model()["openai_compatible_require_web_search"] is True
 
 
 def test_current_model_rejects_invalid_openai_compatible_api_mode(monkeypatch, tmp_path):
@@ -470,13 +631,13 @@ async def test_research_context7_docs_uses_selected_library(monkeypatch, tmp_pat
             {"id": "/wrong/library", "title": "Unrelated"},
             {"id": "/reactjs/react.dev", "title": "React"}]}
     async def docs(library_id, query):
-        assert library_id == "/wrong/library"
+        assert library_id == "/reactjs/react.dev"
         return {"ok": True, "content": "React useEffect cleanup docs"}
     monkeypatch.setattr(service, "context7_library", libraries)
     monkeypatch.setattr(service, "context7_docs", docs)
     result = await service.research("React useEffect API docs", budget="standard", evidence_dir=str(tmp_path))
     assert result["ok"]
-    assert result["citations"][0]["url"] == "context7:/wrong/library"
+    assert result["citations"][0]["url"] == "context7:/reactjs/react.dev"
     assert result["degraded"]  # Retrieval succeeded; Jev verification was unavailable.
 
 
@@ -493,7 +654,7 @@ async def test_research_keeps_discovery_metadata_for_fetch(monkeypatch, tmp_path
     result = await service.research("React API docs", budget="standard", evidence_dir=str(tmp_path))
     assert result["ok"]
     assert result["discovery_sources"][0]["kind"] == "discovery"
-    assert result["citations"] == [{"url": "https://react.dev/reference", "title": "https://react.dev/reference", "provider": "jina"}]
+    assert result["citations"] == [{"url": "https://react.dev/reference", "title": "React docs", "provider": "jina"}]
     assert "Fetched React API documentation" in result["content"]
 
 
@@ -530,10 +691,13 @@ async def test_docs_search_falls_back_to_exa_when_context7_has_no_eligible_candi
     sources, attempts = result["sources"], result["provider_attempts"]
 
     assert sources[0]["provider"] == "exa"
+    # An unrelated library is a miss for this question, not a Context7 failure.
     assert [(attempt["provider"], attempt["status"]) for attempt in attempts] == [
         ("context7", "empty"),
         ("exa", "ok"),
     ]
+    assert attempts[0]["error_type"] == "quality_error"
+    assert "provider_health" not in attempts[0]
 
 
 def test_research_provider_profiles_are_registered_with_capability_boundaries():
@@ -1468,7 +1632,7 @@ def test_zhipu_mcp_key_satisfies_web_search_and_reader_fetch_as_separate_provide
     assert result["ok"] is True
     assert result["missing"] == []
     assert result["capability_status"]["web_search"]["configured"] == ["zhipu-mcp"]
-    assert result["capability_status"]["web_search"]["fallback_chain"] == ["zhipu", "zhipu-mcp", "tavily", "firecrawl", "tinyfish", "deepseek"]
+    assert result["capability_status"]["web_search"]["fallback_chain"] == ["zhipu", "zhipu-mcp", "tavily", "firecrawl", "tinyfish", "deepseek", "yuanbao", "specstream"]
     assert result["capability_status"]["web_fetch"]["configured"] == ["zhipu-mcp-reader"]
 
 
@@ -2511,7 +2675,96 @@ async def test_diagnose_web_search_capability_does_not_change_connectivity_ok(mo
     assert result["checks"][3]["name"] == "联网搜索能力"
     assert result["checks"][3]["status"] == web_status
     if web_status == "warning":
-        assert "XAI_API_URL" in result["recommendation"]
+        assert "OPENAI_COMPATIBLE_TOOLS=web_search" in result["recommendation"]
+        assert "XAI_API_URL" not in result["recommendation"]
+
+
+@pytest.mark.asyncio
+async def test_diagnose_sends_configured_tools_with_search_probes_only(monkeypatch, tmp_path):
+    _reset_config(monkeypatch, tmp_path)
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_URL", "https://api.openai.com/v1")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "sk-test")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_MODEL", "gpt-6.1-sol")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_MODE", "responses")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_TOOLS", "web_search")
+    seen = {}
+
+    async def fake_quick(api_url, api_key, model, *, api_mode):
+        seen["quick"] = api_mode
+        return {"status": "ok", "message": "ok", "has_content": True}
+
+    async def fake_probe(api_url, api_key, model, *, stream, timeout_seconds, api_mode, tools):
+        seen.setdefault("probe_tools", []).append(tools)
+        return {"name": "probe", "status": "ok", "message": "ok", "has_content": True}
+
+    async def fake_web(api_url, api_key, model, *, api_mode, stream, timeout_seconds, tools):
+        seen["web_tools"] = tools
+        return {"name": "联网搜索能力", "status": "warning", "message": "no sources", "has_content": True}
+
+    async def fake_models(*args):
+        return []
+
+    monkeypatch.setattr(service, "_test_openai_compatible_primary", fake_quick)
+    monkeypatch.setattr(service, "_probe_openai_compatible_search_shape", fake_probe)
+    monkeypatch.setattr(service, "_probe_openai_compatible_web_search", fake_web)
+    monkeypatch.setattr(service, "fetch_available_models", fake_models)
+    result = await service.diagnose_openai_compatible()
+
+    assert seen == {"quick": "responses", "probe_tools": [["web_search"], ["web_search"]], "web_tools": ["web_search"]}
+    assert result["configured_tools"] == ["web_search"]
+    assert "web_search" in result["recommendation"] and "OPENAI_COMPATIBLE_TOOLS" in result["recommendation"]
+    assert "OPENAI_COMPATIBLE_TOOLS=web_search" not in result["recommendation"]
+
+
+@pytest.mark.asyncio
+async def test_diagnose_reports_a_rate_limit_instead_of_a_broken_route(monkeypatch, tmp_path):
+    _reset_config(monkeypatch, tmp_path)
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_URL", "https://api.openai.com/v1")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "sk-test")
+    limited = {"status": "warning", "message": "HTTP 429: Rate limit reached", "http_status": 429, "has_content": False}
+
+    async def fake_quick(api_url, api_key, model):
+        return {"status": "ok", "message": "ok", "http_status": 200}
+
+    async def fake_probe(*args, **kwargs):
+        return {"name": "probe", **limited}
+
+    async def fake_web(*args, **kwargs):
+        return {"name": "联网搜索能力", "status": "error", "message": "HTTP 429", "has_content": False}
+
+    async def fake_models(*args):
+        return []
+
+    monkeypatch.setattr(service, "_test_primary_chat_completion", fake_quick)
+    monkeypatch.setattr(service, "_probe_openai_compatible_search_shape", fake_probe)
+    monkeypatch.setattr(service, "_probe_openai_compatible_web_search", fake_web)
+    monkeypatch.setattr(service, "fetch_available_models", fake_models)
+    result = await service.diagnose_openai_compatible()
+
+    assert result["ok"] is False
+    assert result["error_type"] == "rate_limited"
+    assert "429" in result["summary"]
+    assert "OPENAI_COMPATIBLE_TOOLS" not in result["recommendation"]
+
+
+@pytest.mark.asyncio
+async def test_diagnose_rejects_tools_without_responses_mode_without_probe(monkeypatch, tmp_path):
+    _reset_config(monkeypatch, tmp_path)
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_URL", "https://api.openai.com/v1")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "sk-test")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_TOOLS", "web_search")
+
+    async def should_not_probe(*args, **kwargs):
+        raise AssertionError("diagnose should reject the tools setting locally")
+
+    monkeypatch.setattr(service, "_probe_openai_compatible_search_shape", should_not_probe)
+    monkeypatch.setattr(service, "_probe_openai_compatible_web_search", should_not_probe)
+    result = await service.diagnose_openai_compatible()
+
+    assert result["ok"] is False
+    assert result["error_type"] == "parameter_error"
+    assert result["configured_api_mode"] == "chat-completions"
+    assert "OPENAI_COMPATIBLE_API_MODE=responses" in result["error"]
 
 
 @pytest.mark.asyncio
@@ -2749,7 +3002,7 @@ async def test_doctor_tests_main_providers_independently(monkeypatch):
     monkeypatch.setenv("EXA_API_KEY", "exa-test-secret")
     monkeypatch.setenv("TAVILY_API_KEY", "tavily-test-secret")
 
-    async def fake_xai(api_url, api_key, model, reasoning_effort=""):
+    async def fake_xai(*args, **kwargs):
         raise httpx.TimeoutException("xai timeout")
 
     async def fake_openai(api_url, api_key, model, *, api_mode="chat-completions", reasoning_effort=""):
@@ -3472,14 +3725,17 @@ async def test_primary_responses_probe_includes_reasoning_effort(monkeypatch):
 
     monkeypatch.setattr(service.httpx, "AsyncClient", FakeAsyncClient)
 
-    result = await service._test_primary_responses("https://api.example.com", "test-key", "test-model",
-                                                   reasoning_effort="high")
+    result = await service._test_primary_responses(
+        service.XAIResponsesSearchProvider("https://api.example.com", "test-key", "test-model", reasoning_effort="high")
+    )
 
     assert result["status"] == "ok"
     assert captured["url"] == "https://api.example.com/responses"
     assert captured["payload"]["reasoning"] == {"effort": "high"}
 
-    await service._test_primary_responses("https://api.example.com", "test-key", "test-model")
+    await service._test_primary_responses(
+        service.XAIResponsesSearchProvider("https://api.example.com", "test-key", "test-model")
+    )
     assert "reasoning" not in captured["payload"]
 
 
@@ -3488,8 +3744,8 @@ async def test_main_provider_probe_passes_configured_effort(monkeypatch):
     """doctor/测键链路把 provider_config 里的 effort 传进探测请求，与真实 search 请求同一契约"""
     seen = {}
 
-    async def fake_responses(api_url, api_key, model, reasoning_effort=""):
-        seen["xai"] = reasoning_effort
+    async def fake_responses(provider):
+        seen["xai"] = provider.reasoning_effort
         return {"status": "ok"}
 
     async def fake_connection(api_url, api_key, model, *, api_mode="chat-completions", reasoning_effort=""):
@@ -3500,7 +3756,7 @@ async def test_main_provider_probe_passes_configured_effort(monkeypatch):
     monkeypatch.setattr(service, "_test_primary_connection", fake_connection)
 
     await service._test_main_provider_connection({
-        "provider": "xai-responses", "mode": "xai-responses",
+        "provider": "xai-responses", "mode": "xai-responses", "tools": [],
         "api_url": "https://api.example.com", "api_key": "k", "model": "m", "reasoning_effort": "xhigh",
     })
     await service._test_main_provider_connection({

@@ -3,7 +3,7 @@
 Both native clients implement this contract. The Python core owns configuration,
 validation, routing and status. Do not open an HTTP listener or invoke a shell.
 
-Launch the user-selected independent CLI with `--desktop-backend`. For npm installations, use the identified Node executable and package wrapper with that argument. Probe `--desktop-capabilities` for `product:smart-search` and `desktop_protocol_version:1` first. Product versions need not match. Its `launch_command` is the argv that starts the same CLI without a shell (the npm Node and wrapper, a frozen executable, or Python with `-m smart_search.cli`); the Windows App uses it for a CLI inside WSL as `wsl.exe -d <distro> --exec <launch_command…> --desktop-backend`. The native App contains no CLI or Python runtime. An explicitly selected development path may override discovery.
+Launch the user-selected independent CLI with `--desktop-backend`. For npm installations, use the identified Node executable and package wrapper with that argument. Probe `--desktop-capabilities` for `product:smart-search` and `desktop_protocol_version:1` first. Product versions need not match. Its `launch_command` is the argv that starts the same CLI without a shell (the npm Node and wrapper, a frozen executable, or Python with `-m smart_search.cli`); the Windows App uses it for a CLI inside WSL as `wsl.exe -d <distro> --cd ~ --exec <launch_command…> --desktop-backend`. The native App contains no CLI or Python runtime. An explicitly selected development path may override discovery.
 Redirect UTF-8 stdin/stdout/stderr; keep the console hidden on Windows. Each stdin
 and stdout line is one compact JSON object. stderr is diagnostic, never protocol.
 
@@ -115,7 +115,7 @@ This additive desktop-only field is not added to public CLI JSON output.
 Close with own active work offers background/stop-and-quit/return. Background
 has a tray/menu-bar entry. Never terminate external CLI processes.
 
-The native App owns its update settings and scheduler. Sparkle / Velopack check at launch and every 24 hours while enabled. Automatic downloads remain off. Skipping a version persists across launches; manual checks can reveal it again. App update checks and prompts do not require a CLI connection.
+The native App owns its update settings and scheduler. Sparkle / Velopack check once per launch while enabled. Automatic downloads remain off. Only macOS (Sparkle) can skip a version; the skip persists across launches and manual checks can reveal it again. Windows offers only “Update now” and “Later”. App update checks and prompts do not require a CLI connection.
 
 Native clients protect unsaved drafts, owned tasks and protected writes before installation. If connected, request `app.update-prepare` and stop the App-owned protocol process; if disconnected, the SDK can still update the App. No external CLI process is terminated and no CLI installation is replaced by an App update.
 

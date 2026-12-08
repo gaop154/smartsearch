@@ -40,13 +40,16 @@ from .providers.openai_compatible import (
     openai_compatible_endpoint,
 )
 from .providers.sciverse import SciverseProvider
+from .providers.specstream import SpecStreamFetchProvider, SpecStreamSearchProvider
 from .providers.tinyfish import TinyFishFetchProvider, TinyFishSearchProvider
 from .providers.xai_responses import XAIResponsesSearchProvider
+from .providers.yuanbao import YuanbaoSearchProvider
 from .providers.zhipu import ZhipuWebSearchProvider
 from .providers.zhipu_mcp import ZhipuMCPProvider
 from .provider_errors import (
     APPROVED_PROVIDER_ERROR_TYPES,
     ProviderCallError,
+    QueryMissError,
     classify_provider_exception,
     provider_call_error,
     sanitize_provider_error_message,
@@ -177,9 +180,9 @@ RESEARCH_JS_HEAVY_KEYWORDS = {
 RESEARCH_PDF_KEYWORDS = {"pdf", "arxiv", "论文", "paper", ".pdf"}
 RESEARCH_PROFILE_ORDER = {
     "main_search": ["xai-responses", "openai-compatible"],
-    "web_search": ["zhipu", "zhipu-mcp", "tavily", "firecrawl", "tinyfish", "deepseek"],
+    "web_search": ["zhipu", "zhipu-mcp", "tavily", "firecrawl", "tinyfish", "deepseek", "yuanbao", "specstream"],
     "docs_search": ["context7", "exa"],
-    "web_fetch": ["tavily", "jina", "zhipu-mcp-reader", "firecrawl", "tinyfish", "deepseek"],
+    "web_fetch": ["tavily", "jina", "zhipu-mcp-reader", "firecrawl", "tinyfish", "deepseek", "specstream"],
     "vertical_search": ["anysearch"],
     "site_map": ["tavily"],
     "synthesis": ["main-search"],
@@ -272,6 +275,25 @@ PROVIDER_PROFILES: dict[str, dict[str, Any]] = {
         "minimum_profile_role": "",
         "quality_filters": ["non-empty normalized result", "non-empty extracted content"],
         "route_reasons": ["broad source discovery", "Chinese/current discovery", "known URL extraction"],
+    },
+    "yuanbao": {
+        "capability": "web_search",
+        "fallback_group": "web_search",
+        "minimum_profile_role": "",
+        "quality_filters": ["non-empty normalized result"],
+        "route_reasons": ["Chinese/current discovery", "Tencent ecosystem sources"],
+    },
+    # Last on purpose: local rule routing stable-sorts candidates by this
+    # insertion order, so SpecStream ranks after every established web provider.
+    # Experimental until maintainers verify it against the live API.
+    "specstream": {
+        "capability": "web_search",
+        "capabilities": ["web_search", "web_fetch"],
+        "fallback_group": "web_search/web_fetch",
+        "minimum_profile_role": "",
+        "quality_filters": ["non-empty normalized result", "non-empty extracted content", "challenge page rejection"],
+        "route_reasons": ["broad source discovery", "known URL extraction"],
+        "experimental": True,
     },
     "anysearch": {
         "capability": "vertical_search",
@@ -497,6 +519,9 @@ def _attempt_from_exception(capability: str, provider: str, start: float, exc: B
 def _attempt_with_health(capability: str, provider: str, start: float, exc: BaseException) -> dict[str, Any]:
     """Record a raised optional-provider failure in persisted health, then report it."""
     error_type, error = classify_provider_exception(exc)
+    if isinstance(exc, QueryMissError):
+        # Nothing fit this one query; the provider itself answered normally.
+        return _attempt(capability, provider, "empty", start, error_type=error_type, error=error)
     health_extra = _record_provider_result(provider, "error", error_type, error)
     return _attempt(capability, provider, "error", start, error_type=error_type, error=error, extra=health_extra)
 
@@ -532,7 +557,9 @@ PROVIDER_CREDENTIAL_SOURCES: dict[str, Any] = {
     "zhipu-mcp-reader": lambda: (config.zhipu_mcp_api_key, config.zhipu_mcp_reader_api_url),
     "tavily": lambda: (config.tavily_api_key, config.tavily_api_url),
     "firecrawl": lambda: (config.firecrawl_api_key, config.firecrawl_api_url),
+    "specstream": lambda: (config.specstream_api_key, config.specstream_search_api_url, config.specstream_fetch_api_url),
     "tinyfish": lambda: (config.tinyfish_api_key, config.tinyfish_search_api_url, config.tinyfish_fetch_api_url),
+    "yuanbao": lambda: (config.yuanbao_secret_id, config.yuanbao_secret_key, config.yuanbao_api_url),
     "deepseek": lambda: (config.deepseek_api_key, config.deepseek_api_url),
     "exa": lambda: (config.exa_api_key, config.exa_base_url),
     "context7": lambda: (config.context7_api_key, config.context7_base_url),
@@ -989,8 +1016,12 @@ def _provider_configured(provider: str) -> bool:
         return bool(config.zhipu_mcp_api_key)
     if provider == "firecrawl":
         return bool(config.firecrawl_api_key)
+    if provider == "specstream":
+        return bool(config.specstream_api_key)
     if provider == "tinyfish":
         return bool(config.tinyfish_api_key)
+    if provider == "yuanbao":
+        return bool(config.yuanbao_secret_id and config.yuanbao_secret_key)
     if provider == "deepseek":
         return bool(config.deepseek_api_key)
     if provider == "anysearch":
@@ -1095,16 +1126,16 @@ def _citation_items(evidence_items: list[dict[str, Any]]) -> list[dict[str, str]
 
 
 def _evidence_only_synthesis(question: str, evidence_items: list[dict[str, Any]], gaps: list[dict[str, Any]]) -> str:
+    from .evidence import relevant_excerpt
     if not evidence_items:
         return (
             f"未能为 `{question}` 获取可引用的页面正文证据。"
             "本次 research 已停止在降级状态，未对缺证据的结论做断言。"
         )
     lines = [f"Research result for: {question}", ""]
-    lines.append("Evidence-backed findings:")
+    lines.append("Retrieved source excerpts:")
     for index, item in enumerate(evidence_items, 1):
-        content = re.sub(r"\s+", " ", (item.get("content") or "").strip())
-        excerpt = content[:360]
+        excerpt = relevant_excerpt((item.get("content") or "").strip(), question, 1600)
         lines.append(f"{index}. {item.get('title') or item.get('url')} ({item.get('provider')})")
         if excerpt:
             lines.append(f"   Evidence excerpt: {excerpt}")
@@ -1482,6 +1513,7 @@ async def research(
     budget: str = "deep",
     evidence_dir: str = "",
     fallback: str = "auto",
+    stream: bool | None = None,
 ) -> dict[str, Any]:
     start = time.time()
     question = query.strip()
@@ -1498,7 +1530,7 @@ async def research(
     timeout = min(config.search_timeout, {"quick": 45, "standard": 120, "deep": config.search_timeout}[level])
     return await jev_search.search(
         question, validation="strict" if level == "deep" else "balanced", fallback=fallback_mode,
-        providers="auto", timeout_seconds=timeout, research_plan=plan, single_pass=False,
+        providers="auto", timeout_seconds=timeout, stream=stream, research_plan=plan, single_pass=False,
     )
 
 
@@ -1520,10 +1552,12 @@ def get_capability_status() -> dict[str, Any]:
                     ("firecrawl", _provider_configured("firecrawl")),
                     ("tinyfish", _provider_configured("tinyfish")),
                     ("deepseek", _provider_configured("deepseek")),
+                    ("yuanbao", _provider_configured("yuanbao")),
+                    ("specstream", _provider_configured("specstream")),
                 ]
                 if enabled
             ],
-            "fallback_chain": ["zhipu", "zhipu-mcp", "tavily", "firecrawl", "tinyfish", "deepseek"],
+            "fallback_chain": ["zhipu", "zhipu-mcp", "tavily", "firecrawl", "tinyfish", "deepseek", "yuanbao", "specstream"],
         },
         "docs_search": {
             "configured": [
@@ -1546,10 +1580,11 @@ def get_capability_status() -> dict[str, Any]:
                     ("firecrawl", _provider_configured("firecrawl")),
                     ("tinyfish", _provider_configured("tinyfish")),
                     ("deepseek", _provider_configured("deepseek")),
+                    ("specstream", _provider_configured("specstream")),
                 ]
                 if enabled
             ],
-            "fallback_chain": ["tavily", "jina", "zhipu-mcp-reader", "firecrawl", "tinyfish", "deepseek"],
+            "fallback_chain": ["tavily", "jina", "zhipu-mcp-reader", "firecrawl", "tinyfish", "deepseek", "specstream"],
         },
         "vertical_search": {
             "configured": [
@@ -1629,6 +1664,7 @@ def _main_search_provider_configs(model_override: str = "", providers: str = "au
             "model": model_override or config.xai_model,
             "tools": config.parse_xai_tools(config.xai_tools_raw),
             "reasoning_effort": config.xai_reasoning_effort,
+            "stream": config.xai_stream,
             "source": "XAI_*",
         }
 
@@ -1642,7 +1678,8 @@ def _main_search_provider_configs(model_override: str = "", providers: str = "au
             "model": model_override or config.openai_compatible_model,
             "fallback_models": [] if model_override else config.openai_compatible_fallback_models,
             "stream": config.openai_compatible_stream,
-            "tools": [],
+            "tools": config.openai_compatible_tools,
+            "require_web_search": config.openai_compatible_require_web_search,
             "reasoning_effort": config.openai_compatible_reasoning_effort,
             "source": "OPENAI_COMPATIBLE_*",
         }
@@ -1678,6 +1715,8 @@ def _main_search_providers(provider_configs: list[dict[str, Any]], fallback: str
                     provider_config.get("stream", False),
                     provider_config.get("api_mode", provider_config.get("mode", "chat-completions")),
                     reasoning_effort=provider_config.get("reasoning_effort", ""),
+                    tools=provider_config.get("tools") or [],
+                    require_web_search=bool(provider_config.get("require_web_search")),
                 )
             )
     return providers
@@ -1710,6 +1749,7 @@ async def _search_model_channel(
                  "attempt_timeout_seconds": round(remaining, 3)}
         if candidate["provider"] == "xai-responses":
             extra["reasoning_effort"] = candidate.get("reasoning_effort", "")
+            extra["transport"] = "stream" if candidate.get("stream") else "non_stream"
         if candidate.get("fallback_from_model"):
             extra["fallback_from_model"] = candidate["fallback_from_model"]
         if relay:
@@ -1803,8 +1843,13 @@ async def _run_web_fetch_fallback(
     preferred_order: list[str] | None = None,
     *,
     deadline: float | None = None,
+    allowed_providers: set[str] | None = None,
+    attempts: list[dict] | None = None,
+    claimed: set[str] | None = None,
 ) -> tuple[dict[str, Any] | None, list[dict]]:
-    attempts: list[dict] = []
+    # `claimed` holds the readers already used, or in flight, for this URL in
+    # the same research run; they are skipped and each new call is added.
+    attempts = [] if attempts is None else attempts
     providers = []
     if _provider_configured("tavily"):
         providers.append("tavily")
@@ -1818,9 +1863,13 @@ async def _run_web_fetch_fallback(
         providers.append("tinyfish")
     if _provider_configured("deepseek"):
         providers.append("deepseek")
+    if _provider_configured("specstream"):
+        providers.append("specstream")
+    if allowed_providers is not None:
+        providers = [provider for provider in providers if provider in allowed_providers]
     if preferred_order:
         allowed = {provider for provider in providers}
-        ordered = [provider for provider in preferred_order if provider in allowed]
+        ordered = list(dict.fromkeys(provider for provider in preferred_order if provider in allowed))
         ordered.extend(provider for provider in providers if provider not in ordered)
         providers = ordered
     if fallback == "off":
@@ -1833,6 +1882,10 @@ async def _run_web_fetch_fallback(
         return call if deadline is None else asyncio.wait_for(call, deadline - time.monotonic())
 
     for provider in providers:
+        if claimed is not None:
+            if provider in claimed:
+                continue
+            claimed.add(provider)
         start = time.time()
         remaining = deadline - time.monotonic() if deadline is not None else None
         if remaining is not None and remaining <= _CLOCK_RESOLUTION:
@@ -1869,6 +1922,14 @@ async def _run_web_fetch_fallback(
                     continue
             elif provider == "deepseek":
                 content = await bounded(call_deepseek_fetch(url))
+            elif provider == "specstream":
+                data = await bounded(call_specstream_fetch(url))
+                content = data.get("content") if data.get("ok") else None
+                if not data.get("ok"):
+                    status = _attempt_status_for_result(data)
+                    health_extra = _record_provider_result(provider, status, data.get("error_type", ""), data.get("error", ""))
+                    attempts.append(_attempt("web_fetch", provider, status, start, error_type=data.get("error_type", ""), error=data.get("error", ""), extra=health_extra))
+                    continue
             else:
                 content = await bounded(call_firecrawl_scrape(url))
             if content and content.strip():
@@ -1881,6 +1942,9 @@ async def _run_web_fetch_fallback(
                     "content": content,
                 }, attempts
             attempts.append(_attempt("web_fetch", provider, "empty", start))
+        except asyncio.CancelledError:
+            attempts.append(_attempt("web_fetch", provider, "cancelled", start, error_type="cancelled", error="fetch cancelled"))
+            raise
         except Exception as e:
             attempts.append(_attempt_with_health("web_fetch", provider, start, e))
     return None, attempts
@@ -2053,6 +2117,59 @@ async def call_firecrawl_scrape(url: str, ctx=None) -> str | None:
     return None
 
 
+def _specstream_search_provider() -> SpecStreamSearchProvider:
+    return SpecStreamSearchProvider(
+        config.specstream_search_api_url, config.specstream_api_key or "", config.specstream_timeout,
+        verify=config.ssl_verify_enabled,
+    )
+
+
+def _specstream_fetch_provider() -> SpecStreamFetchProvider:
+    return SpecStreamFetchProvider(
+        config.specstream_fetch_api_url, config.specstream_api_key or "", config.specstream_timeout,
+        verify=config.ssl_verify_enabled,
+    )
+
+
+async def call_specstream_search(query: str, max_results: int = 6) -> list[dict] | None:
+    """Return normalized SpecStream candidates; a provider failure raises like TinyFish's."""
+    if not config.provider_enabled("specstream"):
+        return None
+    api_key = config.specstream_api_key
+    if not api_key:
+        return None
+    data = await _decode_provider_json(
+        await _specstream_search_provider().search(query, max_results=max_results),
+        provider="specstream",
+    )
+    if not data.get("ok"):
+        raise ProviderCallError(
+            str(data.get("error_type") or "provider_error"),
+            str(data.get("error") or "SpecStream search failed"),
+            additional_secrets=(api_key,),
+        )
+    results = data.get("results")
+    if not isinstance(results, list):
+        raise ProviderCallError("parse_error", source_message("SpecStream search payload is missing results"))
+    return [item for item in results if isinstance(item, dict)]
+
+
+async def call_specstream_fetch(url: str) -> dict[str, Any]:
+    if disabled := _provider_disabled_result("specstream"):
+        return disabled
+    api_key = config.specstream_api_key
+    if not api_key:
+        return {
+            "ok": False,
+            "provider": "specstream",
+            "url": url,
+            "error_type": "config_error",
+            "error": source_message("SPECSTREAM_API_KEY is not configured."),
+        }
+    raw = await _specstream_fetch_provider().fetch(url)
+    return await _decode_provider_json(raw, provider="specstream")
+
+
 async def call_tinyfish_search(query: str, max_results: int = 6) -> list[dict] | None:
     """Return normalized TinyFish candidates, or None when the provider gave nothing.
 
@@ -2082,6 +2199,29 @@ async def call_tinyfish_search(query: str, max_results: int = 6) -> list[dict] |
     if not isinstance(results, list):
         raise ProviderCallError("parse_error", source_message('TinyFish search payload is missing results'))
     return [item for item in results if isinstance(item, dict)]
+
+
+def _yuanbao_provider() -> YuanbaoSearchProvider:
+    return YuanbaoSearchProvider(
+        config.yuanbao_api_url, config.yuanbao_secret_id or "", config.yuanbao_secret_key or "", config.yuanbao_timeout,
+    )
+
+
+async def call_yuanbao_search(query: str, max_results: int = 6) -> list[dict] | None:
+    """Return normalized Yuanbao Search candidates; a provider failure raises like TinyFish's."""
+    if not _provider_configured("yuanbao"):
+        return None
+    data = await _decode_provider_json(
+        await _yuanbao_provider().search(query, max_results=max_results),
+        provider="yuanbao",
+    )
+    if not data.get("ok"):
+        raise ProviderCallError(
+            str(data.get("error_type") or "provider_error"),
+            str(data.get("error") or "Yuanbao search failed"),
+            additional_secrets=(config.yuanbao_secret_id or "", config.yuanbao_secret_key or ""),
+        )
+    return [item for item in data.get("results") or [] if isinstance(item, dict)]
 
 
 async def call_tinyfish_fetch(url: str) -> dict[str, Any]:
@@ -2260,7 +2400,7 @@ async def fetch(url: str, timeout_seconds: float | None = None) -> dict[str, Any
 
     configured_fetch_providers = [
         provider
-        for provider in ("tavily", "jina", "zhipu-mcp-reader", "firecrawl", "tinyfish", "deepseek")
+        for provider in ("tavily", "jina", "zhipu-mcp-reader", "firecrawl", "tinyfish", "deepseek", "specstream")
         if _provider_configured(provider)
     ]
     if not configured_fetch_providers:
@@ -2806,6 +2946,10 @@ def _diagnose_check_result(
     return result
 
 
+def _rate_limited(*checks: dict[str, Any]) -> bool:
+    return any(check.get("http_status") == 429 for check in checks)
+
+
 def _openai_compatible_diagnosis(quick: dict[str, Any], no_stream: dict[str, Any], stream: dict[str, Any]) -> tuple[bool, str, str]:
     quick_ok = quick.get("status") == "ok"
     no_stream_ok = no_stream.get("status") == "ok"
@@ -2817,6 +2961,12 @@ def _openai_compatible_diagnosis(quick: dict[str, Any], no_stream: dict[str, Any
             True,
             source_message('OpenAI-compatible 主链路正常。'),
             source_message('真实 search 形态的 stream=false 和 stream=true 都能返回。若用户仍卡住，更可能是调用方、PATH、超时设置或上游偶发波动。'),
+        )
+    if _rate_limited(quick, no_stream, stream):
+        return (
+            False,
+            source_message('OpenAI-compatible 被上游限流（HTTP 429），这次诊断判断不了链路是否正常。'),
+            source_message('等一分钟再运行本诊断；经常出现就降低并发、换模型，或提高账户的速率额度。地址、key 和模型名不一定有问题。'),
         )
     if stream_ok and not no_stream_ok:
         return (
@@ -2857,11 +3007,14 @@ async def _probe_openai_compatible_search_shape(
     stream: bool,
     timeout_seconds: float,
     api_mode: str = "chat-completions",
+    tools: list[str] | None = None,
+    require_web_search: bool = False,
 ) -> dict[str, Any]:
     name = f"真实 {api_mode} search 请求 (stream={'true' if stream else 'false'})"
     start = time.time()
-    provider = OpenAICompatibleSearchProvider(api_url, api_key, model, stream=stream, api_mode=api_mode)
-    payload = provider._build_request_payload(search_prompt, get_local_time_info() + "\nping", stream=stream)
+    provider = OpenAICompatibleSearchProvider(api_url, api_key, model, stream=stream, api_mode=api_mode, tools=tools,
+                                              require_web_search=require_web_search)
+    payload = provider._build_search_payload(search_prompt, get_local_time_info() + "\nping", stream=stream)
     headers = provider._build_api_headers()
     headers["User-Agent"] = "smart-search/diagnose"
     timeout = httpx.Timeout(connect=6.0, read=timeout_seconds, write=10.0, pool=None)
@@ -2961,10 +3114,13 @@ async def _probe_openai_compatible_web_search(
     api_mode: str,
     stream: bool,
     timeout_seconds: float,
+    tools: list[str] | None = None,
+    require_web_search: bool = False,
 ) -> dict:
     name = "联网搜索能力"
     start = time.time()
-    provider = OpenAICompatibleSearchProvider(api_url, api_key, model, stream=stream, api_mode=api_mode)
+    provider = OpenAICompatibleSearchProvider(api_url, api_key, model, stream=stream, api_mode=api_mode, tools=tools,
+                                              require_web_search=require_web_search)
     answer = ""
     try:
         content = await asyncio.wait_for(provider.search("What is the latest stable Python release? Cite the source URL."), timeout_seconds)
@@ -2991,16 +3147,15 @@ async def diagnose_openai_compatible(timeout_seconds: float = 30.0) -> dict[str,
     api_key = config.openai_compatible_api_key
     model = config.openai_compatible_model
     info = config.config_path_info()
-    try:
-        api_mode = config.openai_compatible_api_mode
-    except ValueError as e:
+
+    def invalid_config(error: Exception, configured_api_mode: str, summary: str, recommendation: str) -> dict[str, Any]:
         return {
             "ok": False,
             "provider": "openai-compatible",
             "api_url": api_url or "未配置",
             "api_key": config._mask_api_key(api_key) if api_key else "未配置",
             "model": model,
-            "configured_api_mode": "invalid",
+            "configured_api_mode": configured_api_mode,
             "configured_stream": config.openai_compatible_stream,
             "timeout_seconds": timeout_seconds,
             "config_file": info.get("config_file", ""),
@@ -3008,11 +3163,29 @@ async def diagnose_openai_compatible(timeout_seconds: float = 30.0) -> dict[str,
             "checks": [],
             "next_command": OPENAI_COMPATIBLE_DIAGNOSE_COMMAND,
             "error_type": "parameter_error",
-            "error": str(e),
-            "summary": source_message('OpenAI-compatible API mode is invalid.'),
-            "recommendation": source_message('Set OPENAI_COMPATIBLE_API_MODE to chat-completions or responses.'),
+            "error": str(error),
+            "summary": summary,
+            "recommendation": recommendation,
             "elapsed_ms": _elapsed_ms(start),
         }
+
+    try:
+        api_mode = config.openai_compatible_api_mode
+    except ValueError as e:
+        return invalid_config(e, "invalid", source_message('OpenAI-compatible API mode is invalid.'),
+                              source_message('Set OPENAI_COMPATIBLE_API_MODE to chat-completions or responses.'))
+    try:
+        tools = config.openai_compatible_tools
+    except ValueError as e:
+        return invalid_config(e, api_mode, source_message('OpenAI-compatible tools are invalid.'),
+                              source_message('Use OPENAI_COMPATIBLE_TOOLS=web_search (or web_search_preview) only with '
+                                             'OPENAI_COMPATIBLE_API_MODE=responses; otherwise leave it empty.'))
+    try:
+        require_web_search = config.openai_compatible_require_web_search
+    except ValueError as e:
+        return invalid_config(e, api_mode, source_message('OpenAI-compatible web search verification is invalid.'),
+                              source_message('Turn OPENAI_COMPATIBLE_REQUIRE_WEB_SEARCH on only together with '
+                                             'OPENAI_COMPATIBLE_API_MODE=responses and OPENAI_COMPATIBLE_TOOLS=web_search.'))
     endpoint = openai_compatible_endpoint(api_url or "", api_mode)
     result: dict[str, Any] = {
         "ok": False,
@@ -3021,6 +3194,8 @@ async def diagnose_openai_compatible(timeout_seconds: float = 30.0) -> dict[str,
         "api_key": config._mask_api_key(api_key) if api_key else "未配置",
         "model": model,
         "configured_api_mode": api_mode,
+        "configured_tools": tools,
+        "configured_require_web_search": require_web_search,
         "endpoint": endpoint if api_url else "",
         "configured_stream": config.openai_compatible_stream,
         "timeout_seconds": timeout_seconds,
@@ -3047,13 +3222,16 @@ async def diagnose_openai_compatible(timeout_seconds: float = 30.0) -> dict[str,
         )
         return result
 
+    effort_kwargs = (
+        {"reasoning_effort": config.openai_compatible_reasoning_effort}
+        if config.openai_compatible_reasoning_effort
+        else {}
+    )
     try:
         quick = (
-            await _test_primary_chat_completion(api_url, api_key, model,
-                                                reasoning_effort=config.openai_compatible_reasoning_effort)
+            await _test_primary_chat_completion(api_url, api_key, model, **effort_kwargs)
             if api_mode == "chat-completions"
-            else await _test_openai_compatible_primary(api_url, api_key, model, api_mode=api_mode,
-                                                       reasoning_effort=config.openai_compatible_reasoning_effort)
+            else await _test_openai_compatible_primary(api_url, api_key, model, api_mode=api_mode, **effort_kwargs)
         )
     except httpx.TimeoutException as e:
         quick = {"status": "timeout", "message": source_message('轻量 {0} 请求超时: {1}', api_mode, sanitize_provider_error_message(e))}
@@ -3071,18 +3249,23 @@ async def diagnose_openai_compatible(timeout_seconds: float = 30.0) -> dict[str,
         "has_content": bool(quick.get("has_content", quick.get("status") == "ok")),
     }
     result["checks"].append(quick_check)
-    probe_kwargs = {"stream": False, "timeout_seconds": timeout_seconds}
+    # Probes send what a real search sends, tools included; the quick check above never does.
+    tool_kwargs: dict[str, Any] = {"tools": tools} if tools else {}
+    if require_web_search:
+        tool_kwargs["require_web_search"] = True
+    probe_kwargs = {"stream": False, "timeout_seconds": timeout_seconds, **tool_kwargs}
     if api_mode != "chat-completions":
         probe_kwargs["api_mode"] = api_mode
     no_stream = await _probe_openai_compatible_search_shape(api_url, api_key, model, **probe_kwargs)
     result["checks"].append(no_stream)
-    probe_kwargs = {"stream": True, "timeout_seconds": timeout_seconds}
+    probe_kwargs = {"stream": True, "timeout_seconds": timeout_seconds, **tool_kwargs}
     if api_mode != "chat-completions":
         probe_kwargs["api_mode"] = api_mode
     stream = await _probe_openai_compatible_search_shape(api_url, api_key, model, **probe_kwargs)
     result["checks"].append(stream)
     web = await _probe_openai_compatible_web_search(api_url, api_key, model, api_mode=api_mode,
-                                                   stream=config.openai_compatible_stream, timeout_seconds=timeout_seconds)
+                                                   stream=config.openai_compatible_stream, timeout_seconds=timeout_seconds,
+                                                   **tool_kwargs)
     result["checks"].append(web)
     result["web_search_capable"] = web["status"] == "ok"
 
@@ -3111,14 +3294,18 @@ async def diagnose_openai_compatible(timeout_seconds: float = 30.0) -> dict[str,
     result["timeout_policy"] = OPENAI_COMPATIBLE_TIMEOUT_POLICY
 
     ok, summary, recommendation = _openai_compatible_diagnosis(quick_check, no_stream, stream)
-    if web["status"] != "ok":
-        recommendation = source_message('{0} 另外，联网搜索能力检查未通过：{1}。OpenAI-compatible 不会发送搜索工具；如果该模型只能通过 Responses 的 web_search 工具联网，请把 XAI_API_URL、XAI_API_KEY、XAI_MODEL 指向支持 /v1/responses 的中转站。', recommendation, web['message'])
+    # Under a rate limit the web probe fails for the same reason; its advice would mislead.
+    rate_limited = not ok and _rate_limited(quick_check, no_stream, stream)
+    if web["status"] != "ok" and not rate_limited and tools:
+        recommendation = source_message('{0} 另外，联网搜索能力检查未通过：{1}。请求里已经带了 {2} 工具，可能是这个模型或中转站不支持 Responses 的联网工具；换一个支持的模型，或清空 OPENAI_COMPATIBLE_TOOLS 改用自带搜索的模型。', recommendation, web['message'], ", ".join(tools))
+    elif web["status"] != "ok" and not rate_limited:
+        recommendation = source_message('{0} 另外，联网搜索能力检查未通过：{1}。如果这个模型只能通过 Responses 的 web_search 工具联网（例如 OpenAI 官方的 gpt-6.1-sol），请设置 OPENAI_COMPATIBLE_API_MODE=responses 和 OPENAI_COMPATIBLE_TOOLS=web_search；中转站只认旧名时改用 web_search_preview。', recommendation, web['message'])
     if inventory.get("status") == "warning":
         recommendation = source_message('{0} 另外，{1}。兜底只在主模型硬失败后接力，不会再把主模型砍成 30 秒。', recommendation, inventory['message'])
     result.update(
         {
             "ok": ok,
-            "error_type": "" if ok else "network_error",
+            "error_type": "" if ok else "rate_limited" if rate_limited else "network_error",
             "error": "" if ok else summary,
             "summary": summary,
             "recommendation": recommendation,
@@ -3211,23 +3398,18 @@ async def _test_primary_connection(
     return result
 
 
-async def _test_primary_responses(api_url: str, api_key: str, model: str, reasoning_effort: str = "") -> dict[str, Any]:
-    responses_url = f"{api_url.rstrip('/')}/responses"
-    # 探测 payload 与真实 search 请求保持同一 effort 契约，
-    # 避免中转侧（如 sub2api grok_search 兑底 medium）与真实请求行为不一致。
-    probe_payload: dict[str, Any] = {
-        "model": model,
-        "input": [{"role": "user", "content": "Reply with exactly: ok"}],
-        "stream": False,
-    }
-    if reasoning_effort:
-        probe_payload["reasoning"] = {"effort": reasoning_effort}
+async def _test_primary_responses(provider: XAIResponsesSearchProvider) -> dict[str, Any]:
     start = time.time()
     async with httpx.AsyncClient(timeout=20.0) as client:
         response = await client.post(
-            responses_url,
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            json=probe_payload,
+            f"{provider.api_url}/responses",
+            headers={"Authorization": f"Bearer {provider.api_key}", "Content-Type": "application/json"},
+            # Same transport and reasoning as a search, but no tools, so a test never runs a billed search.
+            json={
+                "model": provider.model,
+                "input": [{"role": "user", "content": "Reply with exactly: ok"}],
+                **provider.request_options(),
+            },
         )
         response_time = _elapsed_ms(start)
         if response.status_code != 200:
@@ -3236,13 +3418,15 @@ async def _test_primary_responses(api_url: str, api_key: str, model: str, reason
                 "message": source_message('HTTP {0}: {1}', response.status_code, sanitize_provider_error_message(response.text, limit=100)),
                 "response_time_ms": response_time,
             }
+        # A stream can still fail after HTTP 200, so read it the way a search does.
+        if provider.stream and not await provider.parse_stream(response):
+            return {"status": "warning", "message": source_message('xAI Responses 流式响应没有返回文本'), "response_time_ms": response_time}
         return {"status": "ok", "message": source_message('xAI Responses API 可用 (HTTP {0})', response.status_code), "response_time_ms": response_time}
 
 
 async def _test_main_provider_connection(provider_config: dict[str, Any]) -> dict[str, Any]:
     if provider_config["mode"] == "xai-responses":
-        return await _test_primary_responses(provider_config["api_url"], provider_config["api_key"], provider_config["model"],
-                                             reasoning_effort=provider_config.get("reasoning_effort", ""))
+        return await _test_primary_responses(_main_search_providers([provider_config], fallback="off")[0])
     api_mode = provider_config.get("api_mode", provider_config.get("mode", "chat-completions"))
     if api_mode == "chat-completions":
         return await _test_primary_connection(provider_config["api_url"], provider_config["api_key"], provider_config["model"],
@@ -3258,19 +3442,26 @@ async def _test_main_provider_connection(provider_config: dict[str, Any]) -> dic
 
 async def _safe_test_main_provider_connection(provider_config: dict[str, Any]) -> dict[str, Any]:
     try:
-        return await _test_main_provider_connection(provider_config)
+        result = await _test_main_provider_connection(provider_config)
     except httpx.TimeoutException:
-        return {"status": "timeout", "message": source_message('{0} 请求超时，请检查网络连接或 API URL', provider_config['provider'])}
+        result = {"status": "timeout", "message": source_message('{0} 请求超时，请检查网络连接或 API URL', provider_config['provider'])}
     except httpx.RequestError as e:
-        return {
+        result = {
             "status": "error",
             "message": source_message('{0} 网络错误: {1}', provider_config['provider'], sanitize_provider_error_message(e)),
         }
     except Exception as e:
-        return {
+        result = {
             "status": "error",
             "message": source_message('{0} 未知错误: {1}', provider_config['provider'], sanitize_provider_error_message(e)),
         }
+    if provider_config["mode"] == "xai-responses":
+        # Name what the test sent in every outcome, so it can be compared with a real search.
+        effort, stream = provider_config.get("reasoning_effort", ""), bool(provider_config.get("stream"))
+        result["sent"] = {"reasoning_effort": effort, "stream": stream, "tools": []}
+        sent = ", ".join(([f"reasoning.effort={effort}"] if effort else []) + [f"stream={str(stream).lower()}", "tools=[]"])
+        result["message"] = source_message('{0}（本次发送：{1}）', result["message"], sent)
+    return result
 
 
 async def _test_exa_connection() -> dict[str, Any]:
@@ -3468,6 +3659,47 @@ async def _test_deepseek_connection() -> dict[str, Any]:
     return {"status": "ok", "message": source_message('DeepSeek 搜索与抓取 API 均可用'), "response_time_ms": _elapsed_ms(start)}
 
 
+async def _test_specstream_connection() -> dict[str, Any]:
+    """Probe search and fetch once each; one key and one health fingerprint cover both."""
+    if disabled := _provider_disabled_result("specstream"):
+        return disabled
+    if not config.specstream_api_key:
+        return {"status": "not_configured", "message": source_message("SPECSTREAM_API_KEY is not configured.")}
+    start = time.time()
+    raw_results = await asyncio.gather(
+        _specstream_search_provider().search("specstream connectivity check", max_results=1),
+        _specstream_fetch_provider().fetch("https://example.com"),
+    )
+    # Search alone cannot clear a fetch failure: either failing fails the probe.
+    for operation, raw in zip(("search", "fetch"), raw_results):
+        data = await _decode_provider_json(raw, provider="specstream")
+        if not data.get("ok"):
+            error_type = str(data.get("error_type") or "")
+            status = error_type if error_type in APPROVED_PROVIDER_ERROR_TYPES else "warning"
+            error = data.get("error") or source_message("request did not succeed")
+            message = (source_message("SpecStream search: {0}", error) if operation == "search"
+                       else source_message("SpecStream fetch: {0}", error))
+            return {"status": status, "message": message, "response_time_ms": _elapsed_ms(start)}
+    return {"status": "ok", "message": source_message("Both SpecStream search and fetch APIs are available"),
+            "response_time_ms": _elapsed_ms(start)}
+
+
+async def _test_yuanbao_connection() -> dict[str, Any]:
+    """Run one small search; each call counts against the Tencent Cloud quota."""
+    if disabled := _provider_disabled_result("yuanbao"):
+        return disabled
+    if not (config.yuanbao_secret_id and config.yuanbao_secret_key):
+        return {"status": "not_configured", "message": source_message('YUANBAO_SECRET_ID 或 YUANBAO_SECRET_KEY 未设置，元宝搜索不可用')}
+    start = time.time()
+    data = json.loads(await _yuanbao_provider().search("元宝搜索", max_results=1))
+    if not data.get("ok"):
+        error_type = str(data.get("error_type") or "")
+        status = error_type if error_type in APPROVED_PROVIDER_ERROR_TYPES else "warning"
+        return {"status": status, "message": source_message('元宝搜索：{0}', data.get('error', '请求未成功')),
+                "response_time_ms": _elapsed_ms(start)}
+    return {"status": "ok", "message": source_message('元宝搜索 API 可用'), "response_time_ms": _elapsed_ms(start)}
+
+
 DOCTOR_PROBE_PROVIDERS = {
     "exa_connection_test": "exa",
     "tavily_connection_test": "tavily",
@@ -3477,6 +3709,8 @@ DOCTOR_PROBE_PROVIDERS = {
     "context7_connection_test": "context7",
     "tinyfish_connection_test": "tinyfish",
     "deepseek_connection_test": "deepseek",
+    "yuanbao_connection_test": "yuanbao",
+    "specstream_connection_test": "specstream",
 }
 DOCTOR_PROBE_NEUTRAL_STATUSES = {"not_configured", "configured", "skipped", "disabled"}
 
@@ -3520,7 +3754,9 @@ PROBE_KIND: dict[str, str] = {
     "zhipu-mcp": "live",
     "context7": "live",
     "tinyfish": "live",
+    "yuanbao": "live",
     "deepseek": "live",
+    "specstream": "live",
     "anysearch": "live",
     "sciverse": "live",
     "zhipu-mcp-reader": "shared:zhipu-mcp",
@@ -3534,7 +3770,9 @@ _LIVE_PROBES: dict[str, Any] = {
     "zhipu-mcp": _test_zhipu_mcp_connection,
     "context7": _test_context7_connection,
     "tinyfish": _test_tinyfish_connection,
+    "yuanbao": _test_yuanbao_connection,
     "deepseek": _test_deepseek_connection,
+    "specstream": _test_specstream_connection,
     "anysearch": _test_anysearch_connection,
     "sciverse": _test_sciverse_connection,
     "firecrawl": _test_firecrawl_presence,
@@ -3600,15 +3838,10 @@ async def test_provider_connection(
     async def _run() -> dict[str, Any]:
         nonlocal probe_model
         if kind == "main":
-            if overrides:
-                provider_config = _main_search_override_config(provider, overrides)
-                if provider_config is None:
-                    return {"status": "config_error", "message": source_message('{0} 覆盖参数不完整', provider)}
-            else:
-                configs = _main_search_provider_configs(providers=provider)
-                if not configs:
-                    return {"status": "not_configured", "message": source_message('{0} 未配置', provider)}
-                provider_config = configs[0]
+            configs = _main_search_provider_configs(providers=provider)
+            if not configs:
+                return {"status": "not_configured", "message": source_message('{0} 未配置', provider)}
+            provider_config = configs[0]
             probe_model = str(provider_config.get("model", ""))
             activity.progress("provider.test", provider, probe_model)
             return await _safe_test_main_provider_connection(provider_config)
@@ -3650,41 +3883,13 @@ async def test_provider_connection(
         "error": "" if status == "ok" else str(test.get("message") or ""),
         "health": _provider_health_status(recorded_as),
     }
+    if "sent" in test:
+        result["sent"] = test["sent"]
     if probe_label == "shared":
         result["message"] = (
             f"{result['message']} (与 {recorded_as} 共用同一组凭据)" if result["message"] else f"与 {recorded_as} 共用同一组凭据"
         )
     return result
-
-
-def _main_search_override_config(provider: str, overrides: dict[str, str]) -> dict[str, Any] | None:
-    """Build a main-search provider config from unsaved form values."""
-    get = lambda key, fallback="": str(overrides.get(key) or fallback).strip()  # noqa: E731
-    if provider == "xai-responses":
-        api_key = get("XAI_API_KEY", config.xai_api_key)
-        if not api_key:
-            return None
-        return {
-            "provider": "xai-responses",
-            "mode": "xai-responses",
-            "api_url": get("XAI_API_URL", config.xai_api_url),
-            "api_key": api_key,
-            "model": get("XAI_MODEL", config.xai_model),
-            "reasoning_effort": get("XAI_REASONING_EFFORT", config.xai_reasoning_effort),
-        }
-    api_url = get("OPENAI_COMPATIBLE_API_URL", config.openai_compatible_api_url)
-    api_key = get("OPENAI_COMPATIBLE_API_KEY", config.openai_compatible_api_key)
-    if not api_url or not api_key:
-        return None
-    return {
-        "provider": "openai-compatible",
-        "mode": "openai-compatible",
-        "api_url": api_url,
-        "api_key": api_key,
-        "model": get("OPENAI_COMPATIBLE_MODEL", config.openai_compatible_model),
-        "api_mode": get("OPENAI_COMPATIBLE_API_MODE", config.openai_compatible_api_mode),
-        "reasoning_effort": get("OPENAI_COMPATIBLE_REASONING_EFFORT", config.openai_compatible_reasoning_effort),
-    }
 
 
 async def doctor() -> dict[str, Any]:
@@ -3776,6 +3981,20 @@ async def doctor() -> dict[str, Any]:
     except Exception as e:
         info["deepseek_connection_test"] = {"status": "error", "message": sanitize_provider_error_message(e)}
 
+    try:
+        info["yuanbao_connection_test"] = await _test_yuanbao_connection()
+    except httpx.TimeoutException:
+        info["yuanbao_connection_test"] = {"status": "timeout", "message": source_message('元宝搜索 API 请求超时')}
+    except Exception as e:
+        info["yuanbao_connection_test"] = {"status": "error", "message": sanitize_provider_error_message(e)}
+
+    try:
+        info["specstream_connection_test"] = await _test_specstream_connection()
+    except httpx.TimeoutException:
+        info["specstream_connection_test"] = {"status": "timeout", "message": source_message("SpecStream API request timed out")}
+    except Exception as e:
+        info["specstream_connection_test"] = {"status": "error", "message": sanitize_provider_error_message(e)}
+
     _record_doctor_probes(info)
     info["provider_health"] = provider_health_status()
 
@@ -3845,7 +4064,7 @@ async def doctor() -> dict[str, Any]:
     else:
         info["jev_connection_test"] = {"status": "skipped", "message": source_message('Using local routing; no Jev probe was sent.')}
     retrieval_tests = [*main_connection_tests.values(), *(info.get(f"{name}_connection_test", {}) for name in (
-        "exa", "tavily", "jina", "firecrawl", "zhipu", "zhipu_mcp", "context7", "tinyfish", "deepseek",
+        "exa", "tavily", "jina", "firecrawl", "zhipu", "zhipu_mcp", "context7", "tinyfish", "deepseek", "yuanbao", "specstream",
     ))]
     retrieval_ready = any(test.get("status") in {"ok", "configured"} for test in retrieval_tests)
     info["retrieval_connection_verified"] = any(test.get("status") == "ok" for test in retrieval_tests)
@@ -3879,6 +4098,8 @@ async def doctor() -> dict[str, Any]:
 def current_model() -> dict[str, Any]:
     try:
         api_mode = config.openai_compatible_api_mode
+        tools = config.openai_compatible_tools
+        require_web_search = config.openai_compatible_require_web_search
     except ValueError as e:
         return {
             "ok": False,
@@ -3889,9 +4110,12 @@ def current_model() -> dict[str, Any]:
     return {
         "ok": True,
         "xai_model": config.xai_model,
+        "xai_stream": config.xai_stream,
         "openai_compatible_model": config.openai_compatible_model,
         "openai_compatible_fallback_models": config.openai_compatible_fallback_models,
         "openai_compatible_api_mode": api_mode,
+        "openai_compatible_tools": tools,
+        "openai_compatible_require_web_search": require_web_search,
         "config_file": str(config.config_file),
     }
 
@@ -4031,9 +4255,9 @@ async def _smoke_mock(start: float) -> dict[str, Any]:
             "fallback_chain": MAIN_SEARCH_FALLBACK_CHAIN,
             "ok": True,
         },
-        "web_search": {"configured": ["zhipu"], "fallback_chain": ["zhipu", "zhipu-mcp", "tavily", "firecrawl", "tinyfish", "deepseek"], "ok": True},
+        "web_search": {"configured": ["zhipu"], "fallback_chain": ["zhipu", "zhipu-mcp", "tavily", "firecrawl", "tinyfish", "deepseek", "yuanbao", "specstream"], "ok": True},
         "docs_search": {"configured": ["context7"], "fallback_chain": ["context7", "exa"], "ok": True},
-        "web_fetch": {"configured": ["tavily"], "fallback_chain": ["tavily", "jina", "zhipu-mcp-reader", "firecrawl", "tinyfish", "deepseek"], "ok": True},
+        "web_fetch": {"configured": ["tavily"], "fallback_chain": ["tavily", "jina", "zhipu-mcp-reader", "firecrawl", "tinyfish", "deepseek", "specstream"], "ok": True},
         "vertical_search": {
             "configured": [],
             "fallback_chain": ["anysearch"],
@@ -4262,13 +4486,13 @@ async def _smoke_mock(start: float) -> dict[str, Any]:
         **minimum_status,
         "web_search": {
             "configured": ["zhipu", "zhipu-mcp", "tavily", "firecrawl", "tinyfish"],
-            "fallback_chain": ["zhipu", "zhipu-mcp", "tavily", "firecrawl", "tinyfish", "deepseek"],
+            "fallback_chain": ["zhipu", "zhipu-mcp", "tavily", "firecrawl", "tinyfish", "deepseek", "yuanbao", "specstream"],
             "ok": True,
         },
         "docs_search": {"configured": ["context7", "exa"], "fallback_chain": ["context7", "exa"], "ok": True},
         "web_fetch": {
             "configured": ["tavily", "jina", "zhipu-mcp-reader", "firecrawl", "tinyfish"],
-            "fallback_chain": ["tavily", "jina", "zhipu-mcp-reader", "firecrawl", "tinyfish", "deepseek"],
+            "fallback_chain": ["tavily", "jina", "zhipu-mcp-reader", "firecrawl", "tinyfish", "deepseek", "specstream"],
             "ok": True,
         },
         "vertical_search": {

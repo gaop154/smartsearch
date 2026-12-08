@@ -14,6 +14,7 @@ struct ContentView: View {
     @State private var showingFeedback = false
 
     private var hasFeedback: Bool { model.errorMessage != nil || model.noticeMessage != nil }
+    private var refreshing: Bool { model.isBusy.contains("state") || model.isBusy.contains("environment.detect") }
 
     var body: some View {
         NavigationSplitView {
@@ -103,12 +104,12 @@ struct ContentView: View {
         }
         ToolbarItem(id: "workspace-refresh", placement: .primaryAction) {
             Button {
-                Task { await model.refreshState() }
+                Task { await model.refreshWorkspace() }
             } label: {
                 ZStack {
                     Image(systemName: "arrow.clockwise")
-                        .opacity(model.isBusy.contains("state") ? 0 : 1)
-                    if model.isBusy.contains("state") {
+                        .opacity(refreshing ? 0 : 1)
+                    if refreshing {
                         ProgressView().controlSize(.small)
                     }
                 }
@@ -691,7 +692,7 @@ private struct ConfigurationEditor: View {
 private func capabilityName(_ value: String) -> String {
     ["main_search": L("主搜索"), "docs_search": L("文档检索"), "web_fetch": L("网页抓取"),
      "web_search": L("网页搜索"), "vertical_search": L("垂直检索"), "site_map": L("站点地图"),
-     "synthesis": L("结果汇总"), "other": L("其他能力")][value] ?? value
+     "synthesis": L("结果汇总"), "other": L("其他能力"), "retrieval": L("检索渠道")][value] ?? value
 }
 
 private func providerPurpose(_ group: ProviderFieldGroup) -> String {
@@ -757,7 +758,7 @@ private struct ConfigPreviewView: View {
                     Text(L("检查已完成；请根据还缺的能力决定是否保存。"))
                         .foregroundStyle(.secondary)
                 }
-                ForEach(preview["missing"]?.arrayValue?.map(\.displayString) ?? [], id: \.self) { item in
+                ForEach(preview["missing"]?.arrayValue?.map { capabilityName($0.displayString) } ?? [], id: \.self) { item in
                     Text(item).foregroundStyle(.secondary)
                 }
             }
